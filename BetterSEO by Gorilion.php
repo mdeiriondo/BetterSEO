@@ -697,14 +697,71 @@ function betterseo_c7_api_request($url, $timeout = 30, $use_app_auth = false) {
 	return array('code' => $code, 'body' => $body);
 }
 
+/**
+ * Resolve the selling price and the strikethrough (regular) price of a Commerce7 variant.
+ *
+ * Commerce7 returns three amounts in cents:
+ * - price:          base price
+ * - comparePrice:   manual "was" price shown struck through (optional)
+ * - addToCartPrice: base price after active public promotions (only on /for-web)
+ *
+ * @param array|object|null $variant
+ * @return array Keys price (float|'') = what the customer pays,
+ *               regular_price (float|'') = struck-through price, set only when on sale.
+ */
+function betterseo_c7_resolve_variant_pricing($variant) {
+	$variant = (array) $variant;
+	$result  = array('price' => '', 'regular_price' => '');
+
+	if (!isset($variant['price']) || !is_numeric($variant['price'])) {
+		return $result;
+	}
+
+	$base    = (float) $variant['price'] / 100.0;
+	$selling = $base;
+	if (isset($variant['addToCartPrice']) && is_numeric($variant['addToCartPrice'])) {
+		$selling = (float) $variant['addToCartPrice'] / 100.0;
+	}
+
+	$regular = $base;
+	if (isset($variant['comparePrice']) && is_numeric($variant['comparePrice'])) {
+		$regular = max($regular, (float) $variant['comparePrice'] / 100.0);
+	}
+
+	$result['price'] = $selling;
+	if ($regular > $selling) {
+		$result['regular_price'] = $regular;
+	}
+	return $result;
+}
+
+/**
+ * Google merchant listing strikethrough price node for an Offer.
+ *
+ * @param float|string $regular_price
+ * @return array|null Null when there is no active sale.
+ */
+function betterseo_offer_strikethrough_spec($regular_price) {
+	if ($regular_price === '' || $regular_price === null) {
+		return null;
+	}
+	return array(
+		'@type'         => 'UnitPriceSpecification',
+		'priceType'     => 'https://schema.org/StrikethroughPrice',
+		'price'         => $regular_price,
+		'priceCurrency' => 'USD',
+	);
+}
+
 function betterseo_c7_parse_product_fields_from_api($data) {
 	if (!is_array($data)) {
 		return array(
-			'title'       => '',
-			'description' => '',
-			'image'       => '',
-			'price'       => '',
-			'sku'         => '',
+			'title'         => '',
+			'description'   => '',
+			'image'         => '',
+			'price'         => '',
+			'regular_price' => '',
+			'sku'           => '',
 		);
 	}
 	if (isset($data['product']) && is_array($data['product'])) {
@@ -730,10 +787,7 @@ function betterseo_c7_parse_product_fields_from_api($data) {
 		$image = (string) $data['images'][0]['src'];
 	}
 
-	$price = '';
-	if (isset($data['variants'][0]['price']) && $data['variants'][0]['price'] !== '') {
-		$price = (float) $data['variants'][0]['price'] / 100.0;
-	}
+	$pricing = betterseo_c7_resolve_variant_pricing(isset($data['variants'][0]) ? $data['variants'][0] : null);
 
 	$sku = '';
 	if (!empty($data['variants'][0]['sku'])) {
@@ -741,11 +795,12 @@ function betterseo_c7_parse_product_fields_from_api($data) {
 	}
 
 	return array(
-		'title'       => $title,
-		'description' => $description,
-		'image'       => $image,
-		'price'       => $price,
-		'sku'         => $sku,
+		'title'         => $title,
+		'description'   => $description,
+		'image'         => $image,
+		'price'         => $pricing['price'],
+		'regular_price' => $pricing['regular_price'],
+		'sku'           => $sku,
 	);
 }
 
@@ -1485,7 +1540,8 @@ function gorilion_seo_switcher_inject_functions()
 				}
 
 				// Avoid warnings if data doesn't exist.
-				$price = isset($response->variants[0]->price) ? $response->variants[0]->price / 100.0 : '';
+				$pricing = betterseo_c7_resolve_variant_pricing(isset($response->variants[0]) ? $response->variants[0] : null);
+				$price = $pricing['price'];
 				$description = isset($response->seo->description) ? $response->seo->description : '';
 				$wine = isset($response->wine) ? $response->wine : array();
 				$title = isset($response->seo->title) ? $response->seo->title : '';
@@ -1531,9 +1587,39 @@ function gorilion_seo_switcher_inject_functions()
 				echo '<meta property="og:site_name" content="' . esc_attr($site_title) . "\" />\n";
 				echo "<meta name=\"twitter:card\" content=\"summary_large_image\" />\n";
 
+				// Meta catalog requires a unique item id: SKU, falling back to the Commerce7 product id.
+				$item_id = $sku !== '' ? (string) $sku : (isset($response->id) ? (string) $response->id : '');
+				if ($item_id !== '') {
+					echo '<meta property="product:retailer_item_id" content="' . esc_attr($item_id) . "\" />\n";
+				}
+
+				// Meta catalog (OpenGraph): price = full price, sale_price = discounted price.
+				if ($price !== '') {
+					$og_full_price = $pricing['regular_price'] !== '' ? $pricing['regular_price'] : $price;
+					echo '<meta property="product:price:amount" content="' . esc_attr(number_format((float) $og_full_price, 2, '.', '')) . "\" />\n";
+					echo "<meta property=\"product:price:currency\" content=\"USD\" />\n";
+					if ($pricing['regular_price'] !== '') {
+						echo '<meta property="product:sale_price:amount" content="' . esc_attr(number_format((float) $price, 2, '.', '')) . "\" />\n";
+						echo "<meta property=\"product:sale_price:currency\" content=\"USD\" />\n";
+					}
+				}
+
+				// Google merchant listing: price = what the customer pays, strikethrough = regular price.
+				$offer = [
+					'@type'         => 'Offer',
+					'priceCurrency' => 'USD',
+					'price'         => $price,
+				];
+				$strikethrough = betterseo_offer_strikethrough_spec($pricing['regular_price']);
+				if ($strikethrough !== null) {
+					$offer['priceSpecification'] = $strikethrough;
+				}
+
 				echo '<script type="application/ld+json">' . wp_json_encode( [
 								'@context'    => 'http://schema.org',
 								'@type'       => 'Product',
+								'productID'   => $item_id,
+								'sku'         => (string) $sku,
 								'name'        => $title,
 								'image'       => esc_url( $img ),
 								'description' => $description,
@@ -1542,11 +1628,7 @@ function gorilion_seo_switcher_inject_functions()
 									'name'  => $site_title,
 									'logo'  => esc_url( wp_get_attachment_image_src( get_theme_mod( 'custom_logo' ), 'full' )[0] ),
 								],
-								'offers'      => [
-									'@type'         => 'Offer',
-									'priceCurrency' => 'USD',
-									'price'         => $price,
-								],
+								'offers'      => $offer,
 							], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . '</script>';
 			}
 		}
@@ -1570,6 +1652,7 @@ function gorilion_seo_switcher_inject_functions()
 			add_filter('wpseo_opengraph_desc', 'betterseo_yoast_product_og_desc', 99);
 			add_filter('wpseo_opengraph_image', 'betterseo_yoast_product_og_image', 99);
 			add_filter('wpseo_twitter_image', 'betterseo_yoast_product_og_image', 99);
+			add_action('wpseo_add_opengraph_images', 'betterseo_yoast_product_add_og_image');
 			add_filter('wpseo_robots', 'betterseo_yoast_product_robots', 99);
 
 			$captured_post = $post;
@@ -1610,6 +1693,10 @@ function gorilion_seo_switcher_inject_functions()
 						'price'         => (string) $seo['price'],
 						'availability'  => 'https://schema.org/InStock',
 					);
+					$strikethrough = betterseo_offer_strikethrough_spec(isset($seo['regular_price']) ? $seo['regular_price'] : '');
+					if ($strikethrough !== null) {
+						$schema['offers']['priceSpecification'] = $strikethrough;
+					}
 				}
 
 				$pieces[] = new BetterSEO_Product_Schema_Piece( $schema );
@@ -1675,10 +1762,7 @@ function gorilion_seo_switcher_inject_functions()
 				$img = (string) $data['images'][0]['url'];
 			}
 
-			$price = '';
-			if (isset($data['variants'][0]['price']) && $data['variants'][0]['price'] !== '') {
-				$price = (float) $data['variants'][0]['price'] / 100.0;
-			}
+			$pricing = betterseo_c7_resolve_variant_pricing(isset($data['variants'][0]) ? $data['variants'][0] : null);
 
 			$sku = '';
 			if (!empty($data['variants'][0]['sku'])) {
@@ -1686,11 +1770,12 @@ function gorilion_seo_switcher_inject_functions()
 			}
 
 			$result = array(
-				'title'       => $title,
-				'description' => $desc,
-				'image'       => $img,
-				'price'       => $price,
-				'sku'         => $sku,
+				'title'         => $title,
+				'description'   => $desc,
+				'image'         => $img,
+				'price'         => $pricing['price'],
+				'regular_price' => $pricing['regular_price'],
+				'sku'           => $sku,
 			);
 			set_transient($cache_key, $result, 10 * MINUTE_IN_SECONDS);
 			return $result;
@@ -1763,6 +1848,22 @@ function gorilion_seo_switcher_inject_functions()
 				return $for_web['image'];
 			}
 			return $current;
+		}
+
+		// Yoast only runs wpseo_opengraph_image on images it already found, so
+		// products without a featured image need the image added explicitly.
+		function betterseo_yoast_product_add_og_image($image_container) {
+			if (!is_object($image_container) || !method_exists($image_container, 'add_image_by_url')) {
+				return;
+			}
+			if (method_exists($image_container, 'has_images') && $image_container->has_images()) {
+				return;
+			}
+			$url = betterseo_yoast_product_og_image('');
+			if (empty($url)) {
+				return;
+			}
+			$image_container->add_image_by_url($url);
 		}
 
 		function betterseo_yoast_product_robots($robots) {
