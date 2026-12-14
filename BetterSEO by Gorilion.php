@@ -3,7 +3,7 @@
  * Plugin Name: BetterSEO by Gorilion
  * Plugin URI: https://www.gorilion.com/better-seo/
  * Description: Dynamically enable code for Rank Math or Yoast SEO, and update from GitHub.
- * Version: 2.2
+ * Version: 2.3
  * Author: Gorilion
  * Author URI: https://www.gorilion.com
  * License: GPL2
@@ -805,6 +805,175 @@ function betterseo_c7_parse_product_fields_from_api($data) {
 }
 
 /**
+ * Fetch web-available Commerce7 products from the public for-web endpoint.
+ *
+ * Paginated and capped. When $slug is given, fetches only that collection's
+ * products (collectionSlug); otherwise fetches the full catalog.
+ *
+ * @param string $slug Optional collection slug.
+ * @return array List of product arrays (possibly empty).
+ */
+function betterseo_c7_fetch_collection_products($slug = '') {
+	$max_items = 200;
+	$products  = array();
+	$page      = 1;
+
+	$base = 'https://api.commerce7.com/v1/product/for-web?';
+	if ($slug !== '') {
+		$base .= 'collectionSlug=' . rawurlencode($slug) . '&';
+	}
+
+	while (count($products) < $max_items) {
+		$url    = $base . 'page=' . $page;
+		$result = betterseo_c7_api_request($url, 10, false);
+		if (is_wp_error($result) || (int) $result['code'] !== 200) {
+			break;
+		}
+
+		$data = json_decode($result['body'], true);
+		if (!is_array($data) || empty($data['products']) || !is_array($data['products'])) {
+			break;
+		}
+
+		$products = array_merge($products, $data['products']);
+
+		$total = isset($data['total']) ? (int) $data['total'] : 0;
+		if ($total > 0 && count($products) >= $total) {
+			break;
+		}
+		$page++;
+	}
+
+	return array_slice($products, 0, $max_items);
+}
+
+/**
+ * Build a CollectionPage + ItemList schema array for a Commerce7 collection.
+ *
+ * Hybrid: when a real collection $slug reaches PHP, lists that collection's
+ * products (precise). When it does not — e.g. the Redirection rule
+ * (/collection/.+ -> /collection/, "pass") strips the sub-slug before PHP, so
+ * every /collection/* URL renders the same /collection/ page — it falls back to
+ * the full web-available catalog served identically on every collection URL.
+ * Paginated, capped, and cached ~2h (per tenant+slug precise, per tenant for all).
+ *
+ * Returns the schema WITHOUT an @context key, so the Yoast graph can embed it
+ * directly; the Rank Math path adds @context when echoing a standalone script.
+ *
+ * @param string $slug Optional collection slug from the URL.
+ * @return array|null Schema array, or null when unavailable / empty.
+ */
+function betterseo_c7_build_collection_itemlist($slug = '') {
+	$tenant_id = get_option('betterseo_tenant_id', '');
+	if (empty($tenant_id)) {
+		return null;
+	}
+
+	// The base page name is not a real collection slug.
+	$slug = is_string($slug) ? trim($slug) : '';
+	if ($slug === 'collection') {
+		$slug = '';
+	}
+
+	$cache_key = $slug !== ''
+		? 'betterseo_c7_coll_' . md5($tenant_id . '|' . $slug)
+		: 'betterseo_c7_coll_all_' . md5($tenant_id);
+	$cached = get_transient($cache_key);
+	if (is_array($cached)) {
+		return $cached;
+	}
+
+	$products = betterseo_c7_fetch_collection_products($slug);
+
+	// Fallback: a slug was given but returned nothing -> use the full catalog.
+	if (empty($products) && $slug !== '') {
+		$slug      = '';
+		$cache_key = 'betterseo_c7_coll_all_' . md5($tenant_id);
+		$cached    = get_transient($cache_key);
+		if (is_array($cached)) {
+			return $cached;
+		}
+		$products = betterseo_c7_fetch_collection_products('');
+	}
+
+	if (empty($products)) {
+		return null;
+	}
+
+	$product_base = 'https://' . rtrim($_SERVER['HTTP_HOST'], '/') . '/product/';
+	$elements = array();
+	$position = 1;
+
+	foreach ($products as $product) {
+		if (!is_array($product) || empty($product['slug'])) {
+			continue;
+		}
+		$fields = betterseo_c7_parse_product_fields_from_api($product);
+		if ($fields['title'] === '') {
+			continue;
+		}
+
+		$product_url = $product_base . rawurlencode((string) $product['slug']);
+		$item = array(
+			'@type' => 'Product',
+			'name'  => $fields['title'],
+			'url'   => $product_url,
+		);
+		if ($fields['image'] !== '') {
+			$item['image'] = $fields['image'];
+		}
+		if ($fields['sku'] !== '') {
+			$item['sku'] = $fields['sku'];
+		}
+		if ($fields['price'] !== '') {
+			$offer = array(
+				'@type'         => 'Offer',
+				'url'           => $product_url,
+				'priceCurrency' => 'USD',
+				'price'         => (string) $fields['price'],
+				'availability'  => 'https://schema.org/InStock',
+			);
+			$strikethrough = betterseo_offer_strikethrough_spec($fields['regular_price']);
+			if ($strikethrough !== null) {
+				$offer['priceSpecification'] = $strikethrough;
+			}
+			$item['offers'] = $offer;
+		}
+
+		$elements[] = array(
+			'@type'    => 'ListItem',
+			'position' => $position++,
+			'item'     => $item,
+		);
+	}
+
+	if (empty($elements)) {
+		return null;
+	}
+
+	// No per-collection context is available server-side (see function docblock),
+	// so the list represents the full catalog and is named after the site.
+	$collection_name = get_bloginfo('name');
+
+	$current_url = 'https://' . rtrim($_SERVER['HTTP_HOST'], '/') . strtok($_SERVER['REQUEST_URI'], '?');
+
+	$schema = array(
+		'@type'      => 'CollectionPage',
+		'@id'        => $current_url . '#collection',
+		'url'        => $current_url,
+		'name'       => $collection_name,
+		'mainEntity' => array(
+			'@type'           => 'ItemList',
+			'numberOfItems'   => count($elements),
+			'itemListElement' => $elements,
+		),
+	);
+
+	set_transient($cache_key, $schema, 2 * HOUR_IN_SECONDS);
+	return $schema;
+}
+
+/**
  * Admin product fetch for club fallback (OG + Yoast schema). Cached 10 min per tenant + C7 product id.
  *
  * @param WP_Post $post
@@ -1500,23 +1669,13 @@ function gorilion_seo_switcher_inject_functions()
 
 			// If it's a "collection" page (Commerce7 only).
 			if ($betterseo_platform === 'commerce7' && $post->post_name === 'collection') {
-				$tenant_id = get_option('betterseo_tenant_id', 'default-tenant-id');
-				$collection_url_base = 'https://api.commerce7.com/v1/product/for-web?&collectionSlug=';
-				$url = $collection_url_base . $result;
-				$headers = array('tenant: ' . $tenant_id);
-
-				$curl = curl_init($url);
-				curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
-				curl_setopt($curl, CURLOPT_HTTPHEADER, $headers);
-				$response = curl_exec($curl);
-				if ($response) {
-					$response = json_decode($response);
-					$new_title = isset($response->collection->seo->title) ? $response->collection->seo->title : '';
-					$new_description = isset($response->collection->seo->description) ? $response->collection->seo->description : '';
-
-					echo '<!-- BetterSEO meta -->';
-					echo '<title>' . $new_title . "</title>\n";
-					echo '<meta name="description" content="' . $new_description . "\"/>\n";
+				// ItemList: structured list of the collection's wines. Hybrid — if the
+				// sub-slug reaches PHP it lists that collection; otherwise (Redirection
+				// "pass" strips it) it falls back to the full catalog. See the builder docblock.
+				$collection_schema = betterseo_c7_build_collection_itemlist($result);
+				if (is_array($collection_schema)) {
+					$collection_schema = array_merge(array('@context' => 'https://schema.org'), $collection_schema);
+					echo '<script type="application/ld+json">' . wp_json_encode($collection_schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "</script>\n";
 				}
 			}
 
@@ -1637,6 +1796,30 @@ function gorilion_seo_switcher_inject_functions()
 		// YOAST SEO CODE BLOCK
 		// --------------------------------------------------
 		add_action('wp', 'betterseo_setup_yoast_product_overrides');
+
+		add_action('wp', 'betterseo_setup_yoast_collection_schema');
+		function betterseo_setup_yoast_collection_schema() {
+			global $post;
+			if (!is_object($post) || $post->post_name !== 'collection') {
+				return;
+			}
+			if (get_option('betterseo_platform', 'commerce7') !== 'commerce7') {
+				return;
+			}
+
+			$request_uri = isset($_SERVER['REQUEST_URI']) ? strtok($_SERVER['REQUEST_URI'], '?') : '';
+			$parts = explode('/', trim($request_uri, '/'));
+			$slug  = end($parts);
+
+			add_filter('wpseo_schema_graph_pieces', function( $pieces, $context ) use ( $slug ) {
+				$schema = betterseo_c7_build_collection_itemlist($slug);
+				if ( is_array($schema) ) {
+					$pieces[] = new BetterSEO_Product_Schema_Piece($schema);
+				}
+				return $pieces;
+			}, 99, 2);
+		}
+
 		function betterseo_setup_yoast_product_overrides() {
 			global $post;
 			if (!is_singular('c7_product')) {

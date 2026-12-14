@@ -289,6 +289,219 @@ function betterseo_fetch_ecellar_products( $api_key ) {
 
 
 /* =====================================================================
+ * 3b. COLLECTION / CATEGORY ItemList SCHEMA
+ * ===================================================================== */
+
+/**
+ * Fetch eCellar products for the collection ItemList.
+ *
+ * With a slug -> that category's products (GET /products/categories/{slug}/products).
+ * Without a slug -> the full catalog (reuses betterseo_fetch_ecellar_products).
+ *
+ * @param string $slug    eCellar category slug (empty for full catalog).
+ * @param string $api_key eCellar API key.
+ * @return array List of product arrays (possibly empty).
+ */
+function betterseo_ecellar_fetch_collection_products( $slug, $api_key ) {
+	if ( $slug === '' ) {
+		return betterseo_fetch_ecellar_products( $api_key );
+	}
+
+	$url      = 'https://public.ecellar-api.com/v1/products/categories/' . rawurlencode( $slug ) . '/products';
+	$response = wp_remote_get( $url, array(
+		'timeout' => 10,
+		'headers' => array( 'X-API-Key' => $api_key, 'User-Agent' => 'WordPress' ),
+	) );
+	if ( is_wp_error( $response ) || (int) wp_remote_retrieve_response_code( $response ) !== 200 ) {
+		return array();
+	}
+
+	$data = json_decode( wp_remote_retrieve_body( $response ), true );
+	if ( isset( $data['products'] ) && is_array( $data['products'] ) ) {
+		return $data['products'];
+	}
+	if ( is_array( $data ) ) {
+		return $data;
+	}
+	return array();
+}
+
+/**
+ * Build a CollectionPage + ItemList schema array for an eCellar category.
+ *
+ * Hybrid: with a real category $slug it lists that category's products (precise);
+ * without one — e.g. the Redirection "pass" rule strips the sub-slug so every
+ * category URL renders the bare shop page — it falls back to the full catalog.
+ * Uses the same public eCellar API and X-API-Key as the product sync. Cached ~2h
+ * (per key+slug precise, per key for all).
+ *
+ * NOTE: the eCellar `price` field is in dollars (confirmed against a live
+ * tenant response), so it is emitted as-is — no cents-to-dollars division.
+ *
+ * @param string $slug eCellar category slug (empty for full catalog).
+ * @return array|null Schema array (with @context) or null when unavailable.
+ */
+function betterseo_ecellar_build_collection_itemlist( $slug = '' ) {
+	$api_key   = get_option( 'betterseo_ecellar_api_key', '' );
+	$shop_path = get_option( 'betterseo_ecellar_shop_path', '' );
+	if ( empty( $api_key ) ) {
+		return null;
+	}
+
+	$slug = is_string( $slug ) ? trim( $slug ) : '';
+
+	$cache_key = $slug !== ''
+		? 'betterseo_ecellar_coll_' . md5( $api_key . '|' . $slug )
+		: 'betterseo_ecellar_coll_all_' . md5( $api_key );
+	$cached = get_transient( $cache_key );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	$products = betterseo_ecellar_fetch_collection_products( $slug, $api_key );
+
+	// Fallback: a slug was given but returned nothing -> use the full catalog.
+	if ( empty( $products ) && $slug !== '' ) {
+		$slug      = '';
+		$cache_key = 'betterseo_ecellar_coll_all_' . md5( $api_key );
+		$cached    = get_transient( $cache_key );
+		if ( is_array( $cached ) ) {
+			return $cached;
+		}
+		$products = betterseo_ecellar_fetch_collection_products( '', $api_key );
+	}
+
+	if ( empty( $products ) ) {
+		return null;
+	}
+
+	$product_base = 'https://' . rtrim( $_SERVER['HTTP_HOST'], '/' ) . '/' . trim( $shop_path, '/' ) . '/product/';
+	$elements = array();
+	$position = 1;
+
+	foreach ( $products as $product ) {
+		if ( ! is_array( $product ) || empty( $product['slug'] ) ) {
+			continue;
+		}
+		// Title: use product_name, consistent with the CPT sync (see
+		// betterseo_create_or_update_ecellar_product_post). On some tenants
+		// `display_title` holds the HTML tasting-note description, not the title,
+		// so it must never feed the schema `name`.
+		$name = ! empty( $product['product_name'] ) ? (string) $product['product_name'] : '';
+		$name = trim( html_entity_decode( wp_strip_all_tags( $name ), ENT_QUOTES, 'UTF-8' ) );
+		if ( $name === '' ) {
+			continue;
+		}
+
+		$product_url = $product_base . rawurlencode( (string) $product['slug'] );
+		$item = array(
+			'@type' => 'Product',
+			'name'  => $name,
+			'url'   => $product_url,
+		);
+		if ( ! empty( $product['header_image'] ) ) {
+			$item['image'] = (string) $product['header_image'];
+		} elseif ( ! empty( $product['image_1'] ) ) {
+			$item['image'] = (string) $product['image_1'];
+		}
+		if ( ! empty( $product['SKU'] ) ) {
+			$item['sku'] = (string) $product['SKU'];
+		}
+		if ( isset( $product['price'] ) && is_numeric( $product['price'] ) ) {
+			$item['offers'] = array(
+				'@type'         => 'Offer',
+				'url'           => $product_url,
+				'priceCurrency' => 'USD',
+				'price'         => (string) $product['price'],
+				'availability'  => 'https://schema.org/InStock',
+			);
+		}
+
+		$elements[] = array(
+			'@type'    => 'ListItem',
+			'position' => $position++,
+			'item'     => $item,
+		);
+	}
+
+	if ( empty( $elements ) ) {
+		return null;
+	}
+
+	$current_url = 'https://' . rtrim( $_SERVER['HTTP_HOST'], '/' ) . strtok( $_SERVER['REQUEST_URI'], '?' );
+
+	$collection_name = $slug !== ''
+		? ucwords( str_replace( array( '-', '_' ), ' ', $slug ) )
+		: get_bloginfo( 'name' );
+
+	$schema = array(
+		'@context'   => 'https://schema.org',
+		'@type'      => 'CollectionPage',
+		'@id'        => $current_url . '#collection',
+		'url'        => $current_url,
+		'name'       => $collection_name,
+		'mainEntity' => array(
+			'@type'           => 'ItemList',
+			'numberOfItems'   => count( $elements ),
+			'itemListElement' => $elements,
+		),
+	);
+
+	set_transient( $cache_key, $schema, 2 * HOUR_IN_SECONDS );
+	return $schema;
+}
+
+/**
+ * Inject the collection ItemList JSON-LD on eCellar category listing pages.
+ *
+ * Hybrid detection. Category URLs vary per site:
+ *   {shop_path}/products/{slug}  and  {shop_path}/categorieslist/{slug}.
+ * When the sub-slug reaches PHP we list that category (precise). On sites whose
+ * Redirection "pass" rule collapses every category URL onto the bare shop page
+ * ({shop_path}), the slug is gone and we serve the full catalog there instead.
+ * Product detail pages ({shop_path}/product/{slug}, singular) are left untouched.
+ */
+add_action( 'wp_head', 'betterseo_ecellar_inject_collection_schema', 20 );
+function betterseo_ecellar_inject_collection_schema() {
+	if ( get_option( 'betterseo_platform', 'commerce7' ) !== 'ecellar' ) {
+		return;
+	}
+	$shop_path = trim( get_option( 'betterseo_ecellar_shop_path', '' ), '/' );
+	if ( $shop_path === '' ) {
+		return;
+	}
+
+	$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? strtok( $_SERVER['REQUEST_URI'], '?' ) : '';
+	$request_uri = trim( $request_uri, '/' );
+
+	$quoted = preg_quote( $shop_path, '#' );
+
+	// Never fire on a product detail page.
+	if ( preg_match( '#^' . $quoted . '/product/#', $request_uri ) ) {
+		return;
+	}
+
+	$slug = '';
+	if ( preg_match( '#^' . $quoted . '/(?:products|categorieslist)/([^/]+)/?$#', $request_uri, $m ) ) {
+		// Precise: the sub-slug survived.
+		$slug = $m[1];
+	} elseif ( $request_uri === $shop_path ) {
+		// Bare shop page (slug stripped) -> full catalog.
+		$slug = '';
+	} else {
+		return;
+	}
+
+	$schema = betterseo_ecellar_build_collection_itemlist( $slug );
+	if ( ! is_array( $schema ) ) {
+		return;
+	}
+
+	echo '<script type="application/ld+json">' . wp_json_encode( $schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . "</script>\n";
+}
+
+
+/* =====================================================================
  * 4. CREATE / UPDATE CPT POST
  * ===================================================================== */
 
@@ -1024,7 +1237,16 @@ function betterseo_ecellar_spa_script() {
 			if(!el){ el = document.createElement('link'); el.setAttribute('rel', rel); (document.head||document.documentElement).appendChild(el); }
 			if (href && el.getAttribute('href') !== href) el.setAttribute('href', href);
 		}
-		function isCategoryView(){ return (getParam('view') === 'products' && !!getParam('slug')); }
+		function isCategoryView(){
+			if (getParam('view') === 'products' && !!getParam('slug')) return true;
+			// Path-based category URLs: {shop_path}/products/{slug}
+			var sp = <?php echo json_encode( $shop_path ); ?>;
+			if (sp){
+				var re = new RegExp('^/' + sp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/products/[^/]+/?$');
+				if (re.test(location.pathname)) return true;
+			}
+			return false;
+		}
 
 		function collectProduct(){
 			var nameEl = q('.ecp_ProductDetail [data-ecp-name]') || q('.ecp_ProductDetail h1') || q('.ecp-columns-right h2') || q('.product_title');
