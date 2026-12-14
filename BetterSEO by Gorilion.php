@@ -252,6 +252,11 @@ function gorilion_seo_switcher_register_settings()
 		'gorilion_seo_switcher_settings_group',
 		'betterseo_ecellar_shop_path'
 	);
+	// eCellar category path (e.g. category). Empty = categories live under the shop path.
+	register_setting(
+		'gorilion_seo_switcher_settings_group',
+		'betterseo_ecellar_category_path'
+	);
 	// BetterSEO fields
 	register_setting(
 		'gorilion_seo_switcher_settings_group',
@@ -653,6 +658,50 @@ function betterseo_register_product_cpt() {
 
 /**
  * ------------------------------------------------------------------
+ * COLLECTION SLUG CAPTURE (no CPT)
+ * ------------------------------------------------------------------
+ *
+ * Capture /collection/<slug> into a query var so the single `collection`
+ * page can list only that collection's products. This REPLACES the
+ * Redirection pass-through rule (/collection/.+ -> /collection/) that
+ * stripped the sub-slug before PHP could read it. That Redirection rule
+ * MUST be disabled, or it intercepts the request first.
+ *
+ * After deploying, re-save Settings > Permalinks once to flush the rules.
+ */
+add_action('init', 'betterseo_register_collection_rewrite');
+function betterseo_register_collection_rewrite() {
+	// Only intercept /collection/<something>; the bare /collection/ page keeps
+	// resolving natively (the regex requires a non-empty sub-slug).
+	add_rewrite_rule(
+		'^collection/([^/]+)/?$',
+		'index.php?pagename=collection&collection_slug=$matches[1]',
+		'top'
+	);
+}
+
+add_filter('query_vars', 'betterseo_register_collection_query_var');
+function betterseo_register_collection_query_var($vars) {
+	$vars[] = 'collection_slug';
+	return $vars;
+}
+
+/**
+ * Prevent WordPress from 301-ing /collection/<slug> back to /collection/.
+ * Because the rule resolves to the `collection` page (whose canonical is
+ * /collection/), redirect_canonical() would otherwise strip our sub-slug.
+ */
+add_filter('redirect_canonical', 'betterseo_keep_collection_sub_slug', 10, 2);
+function betterseo_keep_collection_sub_slug($redirect_url, $requested_url) {
+	$collection_slug = get_query_var('collection_slug');
+	if (is_string($collection_slug) && $collection_slug !== '') {
+		return false;
+	}
+	return $redirect_url;
+}
+
+/**
+ * ------------------------------------------------------------------
  * COMMERCE7 API HELPERS
  * ------------------------------------------------------------------
  */
@@ -878,22 +927,21 @@ function betterseo_c7_build_collection_itemlist($slug = '') {
 	$cache_key = $slug !== ''
 		? 'betterseo_c7_coll_' . md5($tenant_id . '|' . $slug)
 		: 'betterseo_c7_coll_all_' . md5($tenant_id);
-	$cached = get_transient($cache_key);
-	if (is_array($cached)) {
-		return $cached;
-	}
 
-	$products = betterseo_c7_fetch_collection_products($slug);
-
-	// Fallback: a slug was given but returned nothing -> use the full catalog.
-	if (empty($products) && $slug !== '') {
-		$slug      = '';
-		$cache_key = 'betterseo_c7_coll_all_' . md5($tenant_id);
-		$cached    = get_transient($cache_key);
-		if (is_array($cached)) {
-			return $cached;
+	// Cache ONLY the product list, never the final schema. The schema embeds the
+	// request-specific URL (@id / url), so caching it would bake one request's URL
+	// into every other request that shares the cache key.
+	//
+	// No full-catalog fallback: a real slug that returns no products yields an empty
+	// result (and thus no ItemList), instead of advertising the whole catalog on an
+	// empty or non-existent collection. The full catalog is served only for the
+	// empty slug ($slug === ''), i.e. the bare /collection/ page.
+	$products = get_transient($cache_key);
+	if (!is_array($products)) {
+		$products = betterseo_c7_fetch_collection_products($slug);
+		if (!empty($products)) {
+			set_transient($cache_key, $products, 2 * HOUR_IN_SECONDS);
 		}
-		$products = betterseo_c7_fetch_collection_products('');
 	}
 
 	if (empty($products)) {
@@ -969,7 +1017,6 @@ function betterseo_c7_build_collection_itemlist($slug = '') {
 		),
 	);
 
-	set_transient($cache_key, $schema, 2 * HOUR_IN_SECONDS);
 	return $schema;
 }
 
@@ -1469,6 +1516,13 @@ function gorilion_seo_switcher_options_page()
                         <p class="description">Slug of the products page (e.g. <code>product-detail</code> or <code>shop</code>). Used as the URL prefix for products and to reuse the Elementor template of that page.</p>
                     </td>
                 </tr>
+                <tr valign="top" class="field-ecellar">
+                    <th scope="row">eCellar Category Path</th>
+                    <td>
+                        <input type="text" name="betterseo_ecellar_category_path" value="<?php echo esc_attr(get_option('betterseo_ecellar_category_path', '')); ?>" />
+                        <p class="description">Slug of the page that lists eCellar categories (e.g. <code>category</code> for <code>/category/products/red-wines/</code>). Leave empty if categories live under the Shop Path.</p>
+                    </td>
+                </tr>
                 <?php if ( $current_mode !== 'cpt' || $betterseo_platform !== 'commerce7' ) : ?>
                 <tr valign="top">
                     <th scope="row">BetterSEO Username</th>
@@ -1669,10 +1723,16 @@ function gorilion_seo_switcher_inject_functions()
 
 			// If it's a "collection" page (Commerce7 only).
 			if ($betterseo_platform === 'commerce7' && $post->post_name === 'collection') {
-				// ItemList: structured list of the collection's wines. Hybrid — if the
-				// sub-slug reaches PHP it lists that collection; otherwise (Redirection
-				// "pass" strips it) it falls back to the full catalog. See the builder docblock.
-				$collection_schema = betterseo_c7_build_collection_itemlist($result);
+				// Hard gate: the per-collection list is driven ONLY by the
+				// `collection_slug` query var, which exists only when the new rewrite
+				// rule resolved the URL (i.e. the new routing is installed). No query
+				// var -> empty slug -> the builder serves the full catalog, preserving
+				// the legacy behavior on sites that kept their Redirection rule.
+				$collection_slug = get_query_var('collection_slug');
+				if (!is_string($collection_slug)) {
+					$collection_slug = '';
+				}
+				$collection_schema = betterseo_c7_build_collection_itemlist($collection_slug);
 				if (is_array($collection_schema)) {
 					$collection_schema = array_merge(array('@context' => 'https://schema.org'), $collection_schema);
 					echo '<script type="application/ld+json">' . wp_json_encode($collection_schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "</script>\n";
@@ -1807,9 +1867,14 @@ function gorilion_seo_switcher_inject_functions()
 				return;
 			}
 
-			$request_uri = isset($_SERVER['REQUEST_URI']) ? strtok($_SERVER['REQUEST_URI'], '?') : '';
-			$parts = explode('/', trim($request_uri, '/'));
-			$slug  = end($parts);
+			// Hard gate: drive the per-collection list ONLY from the `collection_slug`
+			// query var (set only by the new rewrite rule). No query var -> empty slug
+			// -> full catalog, preserving legacy behavior on sites still using the
+			// Redirection pass-through rule.
+			$slug = get_query_var('collection_slug');
+			if (!is_string($slug)) {
+				$slug = '';
+			}
 
 			add_filter('wpseo_schema_graph_pieces', function( $pieces, $context ) use ( $slug ) {
 				$schema = betterseo_c7_build_collection_itemlist($slug);

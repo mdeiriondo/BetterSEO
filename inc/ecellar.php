@@ -353,22 +353,19 @@ function betterseo_ecellar_build_collection_itemlist( $slug = '' ) {
 	$cache_key = $slug !== ''
 		? 'betterseo_ecellar_coll_' . md5( $api_key . '|' . $slug )
 		: 'betterseo_ecellar_coll_all_' . md5( $api_key );
-	$cached = get_transient( $cache_key );
-	if ( is_array( $cached ) ) {
-		return $cached;
-	}
 
-	$products = betterseo_ecellar_fetch_collection_products( $slug, $api_key );
-
-	// Fallback: a slug was given but returned nothing -> use the full catalog.
-	if ( empty( $products ) && $slug !== '' ) {
-		$slug      = '';
-		$cache_key = 'betterseo_ecellar_coll_all_' . md5( $api_key );
-		$cached    = get_transient( $cache_key );
-		if ( is_array( $cached ) ) {
-			return $cached;
+	// Cache ONLY the product list, never the final schema (it embeds the request URL,
+	// which would otherwise bake one request's URL into every shared-key request).
+	//
+	// No full-catalog fallback: a real slug that returns no products yields an empty
+	// result (no ItemList), instead of advertising the whole catalog on an empty or
+	// non-existent category. The full catalog is served only for the empty slug.
+	$products = get_transient( $cache_key );
+	if ( ! is_array( $products ) ) {
+		$products = betterseo_ecellar_fetch_collection_products( $slug, $api_key );
+		if ( ! empty( $products ) ) {
+			set_transient( $cache_key, $products, 2 * HOUR_IN_SECONDS );
 		}
-		$products = betterseo_ecellar_fetch_collection_products( '', $api_key );
 	}
 
 	if ( empty( $products ) ) {
@@ -447,18 +444,73 @@ function betterseo_ecellar_build_collection_itemlist( $slug = '' ) {
 		),
 	);
 
-	set_transient( $cache_key, $schema, 2 * HOUR_IN_SECONDS );
 	return $schema;
+}
+
+/**
+ * Capture {shop_path}/products|categorieslist/{slug} into the `collection_slug`
+ * query var, so the category sub-slug reaches PHP reliably. This is the eCellar
+ * counterpart of the Commerce7 /collection/<slug> rewrite, and the single
+ * trustworthy signal that the new routing is installed.
+ *
+ * The query var itself is registered globally in the main plugin file. After
+ * deploying, re-save Settings > Permalinks once to flush the rules. Sites that
+ * keep their Redirection pass-through rule never populate the query var, so they
+ * keep serving the full catalog (legacy behavior).
+ */
+/**
+ * Base path of the eCellar category listing pages.
+ *
+ * Uses the optional "eCellar Category Path" setting when the site lists
+ * categories under a different page than the products (e.g. /category/products/x
+ * while products live under /product-detail/). Empty -> falls back to the shop
+ * path, which keeps the original behavior for existing sites.
+ *
+ * @return string Trimmed path, or '' when neither option is set.
+ */
+function betterseo_ecellar_category_path() {
+	$category_path = trim( (string) get_option( 'betterseo_ecellar_category_path', '' ), '/' );
+	if ( $category_path !== '' ) {
+		return $category_path;
+	}
+	return trim( (string) get_option( 'betterseo_ecellar_shop_path', '' ), '/' );
+}
+
+add_action( 'init', 'betterseo_register_ecellar_collection_rewrite' );
+function betterseo_register_ecellar_collection_rewrite() {
+	if ( get_option( 'betterseo_platform', 'commerce7' ) !== 'ecellar' ) {
+		return;
+	}
+	$category_path = betterseo_ecellar_category_path();
+	if ( $category_path === '' ) {
+		return;
+	}
+	add_rewrite_rule(
+		'^' . $category_path . '/(?:products|categorieslist)/([^/]+)/?$',
+		'index.php?pagename=' . $category_path . '&collection_slug=$matches[1]',
+		'top'
+	);
+}
+
+/**
+ * Flush rewrite rules when the category path is set or changed, so the new
+ * category rewrite takes effect without a manual Permalinks save.
+ */
+add_action( 'add_option_betterseo_ecellar_category_path', 'betterseo_on_ecellar_category_path_change' );
+add_action( 'update_option_betterseo_ecellar_category_path', 'betterseo_on_ecellar_category_path_change' );
+function betterseo_on_ecellar_category_path_change() {
+	betterseo_register_ecellar_collection_rewrite();
+	flush_rewrite_rules();
 }
 
 /**
  * Inject the collection ItemList JSON-LD on eCellar category listing pages.
  *
- * Hybrid detection. Category URLs vary per site:
+ * Category URLs vary per site:
  *   {shop_path}/products/{slug}  and  {shop_path}/categorieslist/{slug}.
- * When the sub-slug reaches PHP we list that category (precise). On sites whose
- * Redirection "pass" rule collapses every category URL onto the bare shop page
- * ({shop_path}), the slug is gone and we serve the full catalog there instead.
+ * The per-category list is driven by the `collection_slug` query var (set by the
+ * rewrite rule above). When it is absent — bare shop page, or a site still using
+ * the Redirection pass-through rule — the full catalog is served instead.
  * Product detail pages ({shop_path}/product/{slug}, singular) are left untouched.
  */
 add_action( 'wp_head', 'betterseo_ecellar_inject_collection_schema', 20 );
@@ -466,30 +518,34 @@ function betterseo_ecellar_inject_collection_schema() {
 	if ( get_option( 'betterseo_platform', 'commerce7' ) !== 'ecellar' ) {
 		return;
 	}
-	$shop_path = trim( get_option( 'betterseo_ecellar_shop_path', '' ), '/' );
-	if ( $shop_path === '' ) {
+	$shop_path     = trim( get_option( 'betterseo_ecellar_shop_path', '' ), '/' );
+	$category_path = betterseo_ecellar_category_path();
+	if ( $category_path === '' ) {
 		return;
 	}
 
 	$request_uri = isset( $_SERVER['REQUEST_URI'] ) ? strtok( $_SERVER['REQUEST_URI'], '?' ) : '';
 	$request_uri = trim( $request_uri, '/' );
 
-	$quoted = preg_quote( $shop_path, '#' );
-
 	// Never fire on a product detail page.
-	if ( preg_match( '#^' . $quoted . '/product/#', $request_uri ) ) {
+	if ( $shop_path !== '' && preg_match( '#^' . preg_quote( $shop_path, '#' ) . '/product/#', $request_uri ) ) {
 		return;
 	}
 
-	$slug = '';
-	if ( preg_match( '#^' . $quoted . '/(?:products|categorieslist)/([^/]+)/?$#', $request_uri, $m ) ) {
-		// Precise: the sub-slug survived.
-		$slug = $m[1];
-	} elseif ( $request_uri === $shop_path ) {
-		// Bare shop page (slug stripped) -> full catalog.
-		$slug = '';
-	} else {
+	// Only act on the category listing page itself or its category URLs.
+	$quoted          = preg_quote( $category_path, '#' );
+	$on_listing_page = ( $request_uri === $category_path )
+		|| preg_match( '#^' . $quoted . '/(?:products|categorieslist)(?:/|$)#', $request_uri );
+	if ( ! $on_listing_page ) {
 		return;
+	}
+
+	// Hard gate: drive the per-category list ONLY from the `collection_slug` query
+	// var (set by the eCellar rewrite rule). No query var -> empty slug -> full
+	// catalog, preserving legacy behavior on sites still using Redirection.
+	$slug = get_query_var( 'collection_slug' );
+	if ( ! is_string( $slug ) ) {
+		$slug = '';
 	}
 
 	$schema = betterseo_ecellar_build_collection_itemlist( $slug );
