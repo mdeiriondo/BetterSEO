@@ -857,15 +857,18 @@ function betterseo_c7_parse_product_fields_from_api($data) {
  * Fetch web-available Commerce7 products from the public for-web endpoint.
  *
  * Paginated and capped. When $slug is given, fetches only that collection's
- * products (collectionSlug); otherwise fetches the full catalog.
+ * products (collectionSlug); otherwise fetches the full catalog. With a slug,
+ * the same response also carries the collection itself (title, content, seo),
+ * which is captured from the first page at no extra request.
  *
  * @param string $slug Optional collection slug.
- * @return array List of product arrays (possibly empty).
+ * @return array { products: array, collection: array|null }
  */
-function betterseo_c7_fetch_collection_products($slug = '') {
-	$max_items = 200;
-	$products  = array();
-	$page      = 1;
+function betterseo_c7_fetch_collection_data($slug = '') {
+	$max_items  = 200;
+	$products   = array();
+	$collection = null;
+	$page       = 1;
 
 	$base = 'https://api.commerce7.com/v1/product/for-web?';
 	if ($slug !== '') {
@@ -880,7 +883,13 @@ function betterseo_c7_fetch_collection_products($slug = '') {
 		}
 
 		$data = json_decode($result['body'], true);
-		if (!is_array($data) || empty($data['products']) || !is_array($data['products'])) {
+		if (!is_array($data)) {
+			break;
+		}
+		if ($collection === null && isset($data['collection']) && is_array($data['collection'])) {
+			$collection = $data['collection'];
+		}
+		if (empty($data['products']) || !is_array($data['products'])) {
 			break;
 		}
 
@@ -893,7 +902,167 @@ function betterseo_c7_fetch_collection_products($slug = '') {
 		$page++;
 	}
 
-	return array_slice($products, 0, $max_items);
+	return array(
+		'products'   => array_slice($products, 0, $max_items),
+		'collection' => $collection,
+	);
+}
+
+/**
+ * Normalize a collection slug coming from the URL / query var.
+ * The base page name "collection" is not a real collection slug.
+ *
+ * @param mixed $slug
+ * @return string
+ */
+function betterseo_c7_normalize_collection_slug($slug) {
+	$slug = is_string($slug) ? trim($slug) : '';
+	return $slug === 'collection' ? '' : $slug;
+}
+
+/**
+ * Cached collection data (products + collection object) for a slug.
+ *
+ * Caches only data, never request-specific output, so every URL builds its own
+ * schema / meta from it. Memoized per request because the title, meta and schema
+ * hooks all read it. The key prefix differs from the old product-only cache so
+ * stale transients in the old format are never read as the new one.
+ *
+ * @param string $slug Collection slug ('' = full catalog).
+ * @return array|null { products: array, collection: array|null }, or null when empty.
+ */
+function betterseo_c7_get_collection_data($slug = '') {
+	static $memo = array();
+
+	$tenant_id = get_option('betterseo_tenant_id', '');
+	if (empty($tenant_id)) {
+		return null;
+	}
+
+	$slug = betterseo_c7_normalize_collection_slug($slug);
+	if (array_key_exists($slug, $memo)) {
+		return $memo[$slug];
+	}
+
+	$cache_key = $slug !== ''
+		? 'betterseo_c7_colldata_' . md5($tenant_id . '|' . $slug)
+		: 'betterseo_c7_colldata_all_' . md5($tenant_id);
+
+	$data = get_transient($cache_key);
+	if (!is_array($data) || !isset($data['products'])) {
+		$data = betterseo_c7_fetch_collection_data($slug);
+		if (!empty($data['products'])) {
+			set_transient($cache_key, $data, 2 * HOUR_IN_SECONDS);
+		}
+	}
+
+	$memo[$slug] = empty($data['products']) ? null : $data;
+	return $memo[$slug];
+}
+
+/**
+ * Convert an HTML fragment to single-line plain text (drops <style>/<script>
+ * blocks and comments, decodes entities, collapses whitespace).
+ *
+ * @param string $html
+ * @return string
+ */
+function betterseo_html_to_plain_text($html) {
+	$text = preg_replace('#<(style|script)\b[^>]*>.*?</\1>#is', ' ', (string) $html);
+	$text = preg_replace('#<!--.*?-->#s', ' ', (string) $text);
+	$text = wp_strip_all_tags((string) $text);
+	$text = html_entity_decode($text, ENT_QUOTES, 'UTF-8');
+	return trim((string) preg_replace('/[\s\x{00A0}]+/u', ' ', $text));
+}
+
+/**
+ * Whether a text looks like CSS rather than prose. Commerce7 auto-generates the
+ * SEO description from the collection content, so a content that starts with a
+ * <style> block yields a "description" made of CSS rules.
+ *
+ * @param string $text
+ * @return bool
+ */
+function betterseo_text_looks_like_css($text) {
+	return (bool) preg_match('/\{[^}]*:[^}]*;|--[a-z0-9-]+\s*:/i', (string) $text);
+}
+
+/**
+ * Truncate text to $max characters on a word boundary, adding an ellipsis.
+ *
+ * @param string $text
+ * @param int    $max
+ * @return string
+ */
+function betterseo_truncate_text($text, $max = 160) {
+	$text = (string) $text;
+	if (mb_strlen($text) <= $max) {
+		return $text;
+	}
+	$cut   = mb_substr($text, 0, $max);
+	$space = mb_strrpos($cut, ' ');
+	if ($space !== false && $space > $max * 0.6) {
+		$cut = mb_substr($cut, 0, $space);
+	}
+	return rtrim($cut, " ,.;:-") . '…';
+}
+
+/**
+ * SEO meta for a Commerce7 collection page, taken from the collection itself.
+ *
+ * - name:        collection Title.
+ * - title:       collection SEO title; falls back to "{name} - {site name}" when
+ *                it is empty or just equal to the name (Commerce7's default).
+ * - description: collection SEO description; falls back to the collection
+ *                content as plain text. CSS-looking values are discarded.
+ * - url:         self canonical, /collection/{slug}/.
+ *
+ * Only for a real slug: the bare /collection/ page (and legacy sites without the
+ * new routing) keep their current meta untouched.
+ *
+ * @param string $slug Collection slug.
+ * @return array|null { name, title, description, url }, or null when unavailable.
+ */
+function betterseo_c7_get_collection_meta($slug) {
+	$slug = betterseo_c7_normalize_collection_slug($slug);
+	if ($slug === '') {
+		return null;
+	}
+
+	$data = betterseo_c7_get_collection_data($slug);
+	if (!is_array($data) || empty($data['collection']) || !is_array($data['collection'])) {
+		return null;
+	}
+	$collection = $data['collection'];
+
+	$name = isset($collection['title']) ? betterseo_html_to_plain_text($collection['title']) : '';
+	if ($name === '') {
+		return null;
+	}
+	$seo = isset($collection['seo']) && is_array($collection['seo']) ? $collection['seo'] : array();
+
+	// Commerce7 defaults the SEO title to the collection title when none was set,
+	// so an SEO title equal to the name is treated as "not set" and gets the site
+	// name appended, like any other fallback.
+	$title = isset($seo['title']) ? betterseo_html_to_plain_text($seo['title']) : '';
+	if ($title === '' || $title === $name || betterseo_text_looks_like_css($title)) {
+		$title = $name . ' - ' . get_bloginfo('name');
+	}
+
+	$description = isset($seo['description']) ? betterseo_html_to_plain_text($seo['description']) : '';
+	if ($description === '' || betterseo_text_looks_like_css($description)) {
+		$description = isset($collection['content']) ? betterseo_html_to_plain_text($collection['content']) : '';
+	}
+	if (betterseo_text_looks_like_css($description)) {
+		$description = '';
+	}
+
+	return array(
+		'name'        => $name,
+		'title'       => $title,
+		'description' => betterseo_truncate_text($description, 160),
+		'url'         => home_url('/collection/' . rawurlencode($slug) . '/'),
+	);
 }
 
 /**
@@ -918,35 +1087,20 @@ function betterseo_c7_build_collection_itemlist($slug = '') {
 		return null;
 	}
 
-	// The base page name is not a real collection slug.
-	$slug = is_string($slug) ? trim($slug) : '';
-	if ($slug === 'collection') {
-		$slug = '';
-	}
+	$slug = betterseo_c7_normalize_collection_slug($slug);
 
-	$cache_key = $slug !== ''
-		? 'betterseo_c7_coll_' . md5($tenant_id . '|' . $slug)
-		: 'betterseo_c7_coll_all_' . md5($tenant_id);
-
-	// Cache ONLY the product list, never the final schema. The schema embeds the
-	// request-specific URL (@id / url), so caching it would bake one request's URL
-	// into every other request that shares the cache key.
+	// Data (not the schema) is cached per slug; the schema is rebuilt per request
+	// because it embeds the request URL.
 	//
 	// No full-catalog fallback: a real slug that returns no products yields an empty
 	// result (and thus no ItemList), instead of advertising the whole catalog on an
 	// empty or non-existent collection. The full catalog is served only for the
 	// empty slug ($slug === ''), i.e. the bare /collection/ page.
-	$products = get_transient($cache_key);
-	if (!is_array($products)) {
-		$products = betterseo_c7_fetch_collection_products($slug);
-		if (!empty($products)) {
-			set_transient($cache_key, $products, 2 * HOUR_IN_SECONDS);
-		}
-	}
-
-	if (empty($products)) {
+	$data = betterseo_c7_get_collection_data($slug);
+	if (!is_array($data)) {
 		return null;
 	}
+	$products = $data['products'];
 
 	$product_base = 'https://' . rtrim($_SERVER['HTTP_HOST'], '/') . '/product/';
 	$elements = array();
@@ -999,9 +1153,10 @@ function betterseo_c7_build_collection_itemlist($slug = '') {
 		return null;
 	}
 
-	// No per-collection context is available server-side (see function docblock),
-	// so the list represents the full catalog and is named after the site.
-	$collection_name = get_bloginfo('name');
+	// A real collection is named (and described) after itself; the full-catalog
+	// list on the bare /collection/ page is named after the site.
+	$meta            = betterseo_c7_get_collection_meta($slug);
+	$collection_name = is_array($meta) ? $meta['name'] : get_bloginfo('name');
 
 	$current_url = 'https://' . rtrim($_SERVER['HTTP_HOST'], '/') . strtok($_SERVER['REQUEST_URI'], '?');
 
@@ -1016,6 +1171,9 @@ function betterseo_c7_build_collection_itemlist($slug = '') {
 			'itemListElement' => $elements,
 		),
 	);
+	if (is_array($meta) && $meta['description'] !== '') {
+		$schema['description'] = $meta['description'];
+	}
 
 	return $schema;
 }
@@ -1653,6 +1811,62 @@ function gorilion_seo_switcher_inject_functions()
 			}
 		}
 
+		// Per-collection title / description / self canonical for Commerce7
+		// collection pages. Rank Math's head output is removed on the `collection`
+		// page (see rankmath_disable_features), so the title goes through the
+		// document-title filters and the meta tags are printed here. Only for a
+		// real slug: the bare /collection/ page is left untouched.
+		add_action('wp', 'betterseo_setup_rankmath_collection_meta');
+		function betterseo_setup_rankmath_collection_meta() {
+			global $post;
+			if (!is_object($post) || $post->post_name !== 'collection') {
+				return;
+			}
+			if (get_option('betterseo_platform', 'commerce7') !== 'commerce7') {
+				return;
+			}
+
+			// Rank Math prints <title> inside `rank_math/head`, which is removed on
+			// this page, so the title must be printed here. Skip it when WordPress
+			// core still renders its own title tag, to avoid a duplicate.
+			add_action('wp_head', 'betterseo_print_rankmath_collection_title', 2);
+
+			$meta = betterseo_c7_get_collection_meta(get_query_var('collection_slug'));
+			if (!is_array($meta)) {
+				return;
+			}
+
+			$title = $meta['title'];
+			add_filter('rank_math/frontend/title', function () use ($title) { return $title; }, PHP_INT_MAX);
+			add_filter('pre_get_document_title', function () use ($title) { return $title; }, PHP_INT_MAX);
+
+			// Avoid a second canonical from WordPress core.
+			remove_action('wp_head', 'rel_canonical');
+
+			add_action('wp_head', function () use ($meta) {
+				echo "\n<!-- BetterSEO collection meta :: VERSION " . BETTERSEO_VERSION . " :: RANKMATH -->\n";
+				if ($meta['description'] !== '') {
+					echo '<meta name="description" content="' . esc_attr($meta['description']) . "\" />\n";
+				}
+				echo '<link rel="canonical" href="' . esc_url($meta['url']) . "\" />\n";
+				echo "<meta property=\"og:type\" content=\"website\" />\n";
+				echo '<meta property="og:title" content="' . esc_attr($meta['title']) . "\" />\n";
+				if ($meta['description'] !== '') {
+					echo '<meta property="og:description" content="' . esc_attr($meta['description']) . "\" />\n";
+				}
+				echo '<meta property="og:url" content="' . esc_url($meta['url']) . "\" />\n";
+				echo '<meta property="og:site_name" content="' . esc_attr(get_bloginfo('name')) . "\" />\n";
+			}, 2);
+		}
+
+		function betterseo_print_rankmath_collection_title() {
+			if (has_action('wp_head', '_wp_render_title_tag')) {
+				return;
+			}
+			// wp_get_document_title() already escapes its output.
+			echo '<title>' . wp_get_document_title() . "</title>\n";
+		}
+
 		// Custom sitemap provider: only needed in legacy PAGE mode or non-Commerce7 platforms.
 		// In CPT + Commerce7 mode, RankMath indexes c7_product posts natively.
 		if ( betterseo_get_mode() !== 'cpt' || get_option('betterseo_platform', 'commerce7') !== 'commerce7' ) {
@@ -1874,6 +2088,25 @@ function gorilion_seo_switcher_inject_functions()
 			$slug = get_query_var('collection_slug');
 			if (!is_string($slug)) {
 				$slug = '';
+			}
+
+			// Per-collection title / description / self canonical, taken from the
+			// Commerce7 collection. Only for a real slug: the bare /collection/ page
+			// keeps Yoast's own meta.
+			$meta = betterseo_c7_get_collection_meta($slug);
+			if (is_array($meta)) {
+				$title       = $meta['title'];
+				$description = $meta['description'];
+				$url         = $meta['url'];
+
+				add_filter('wpseo_title', function () use ($title) { return $title; }, 99);
+				add_filter('wpseo_opengraph_title', function () use ($title) { return $title; }, 99);
+				add_filter('wpseo_canonical', function () use ($url) { return $url; }, 99);
+				add_filter('wpseo_opengraph_url', function () use ($url) { return $url; }, 99);
+				if ($description !== '') {
+					add_filter('wpseo_metadesc', function () use ($description) { return $description; }, 99);
+					add_filter('wpseo_opengraph_desc', function () use ($description) { return $description; }, 99);
+				}
 			}
 
 			add_filter('wpseo_schema_graph_pieces', function( $pieces, $context ) use ( $slug ) {
