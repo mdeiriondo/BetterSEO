@@ -198,6 +198,12 @@ if (file_exists($puc_path)) {
 // eCellar integration
 require_once plugin_dir_path(__FILE__) . 'inc/ecellar.php';
 
+// SEO plugin integrations (one module per supported SEO plugin).
+require_once plugin_dir_path(__FILE__) . 'inc/seo-rankmath.php';
+require_once plugin_dir_path(__FILE__) . 'inc/seo-yoast.php';
+require_once plugin_dir_path(__FILE__) . 'inc/seo-seopress.php';
+require_once plugin_dir_path(__FILE__) . 'inc/seo-aioseo.php';
+
 
 /**
  * ------------------------------------------------------------------
@@ -230,7 +236,8 @@ function gorilion_seo_switcher_register_settings()
 	// Register the SEO plugin choice setting.
 	register_setting(
 		'gorilion_seo_switcher_settings_group',
-		'gorilion_seo_switcher_choice'
+		'gorilion_seo_switcher_choice',
+		array('sanitize_callback' => 'betterseo_sanitize_seo_choice')
 	);
 	// Register the Tenant ID setting.
 	register_setting(
@@ -364,7 +371,7 @@ function betterseo_c7_validate_app_key($plaintext, $tenant_id = '') {
 	}
 	if (empty($tenant_id)) {
 		betterseo_set_c7_app_key_admin_notice(
-			__('Commerce7 App Key saved, but Tenant ID is missing — could not verify.', 'gorilion-seo-switcher'),
+			__('Commerce7 App Key saved, but Tenant ID is missing â€” could not verify.', 'gorilion-seo-switcher'),
 			'warning'
 		);
 		return 'unverified';
@@ -383,21 +390,21 @@ function betterseo_c7_validate_app_key($plaintext, $tenant_id = '') {
 
 	if ($code === 401) {
 		betterseo_set_c7_app_key_admin_notice(
-			__('App Key rejected — verify it was copy-pasted correctly or contact Gorilion. Key was not saved.', 'gorilion-seo-switcher'),
+			__('App Key rejected â€” verify it was copy-pasted correctly or contact Gorilion. Key was not saved.', 'gorilion-seo-switcher'),
 			'error'
 		);
 		return 'invalid';
 	}
 	if ($code === 403) {
 		betterseo_set_c7_app_key_admin_notice(
-			__('App Key rejected — verify it was copy-pasted correctly or contact Gorilion. Key was not saved.', 'gorilion-seo-switcher'),
+			__('App Key rejected â€” verify it was copy-pasted correctly or contact Gorilion. Key was not saved.', 'gorilion-seo-switcher'),
 			'error'
 		);
 		return 'invalid';
 	}
 	if ($code !== 200) {
 		betterseo_set_c7_app_key_admin_notice(
-			__('Couldn\'t reach Commerce7 — check tenant ID and network. Key was saved but not verified.', 'gorilion-seo-switcher'),
+			__('Couldn\'t reach Commerce7 â€” check tenant ID and network. Key was saved but not verified.', 'gorilion-seo-switcher'),
 			'warning'
 		);
 		return 'unverified';
@@ -514,6 +521,14 @@ function betterseo_on_platform_change($old_value, $value, $option) {
 function betterseo_get_mode() {
 	$mode = get_option('betterseo_mode', 'cpt');
 	return ($mode === 'page') ? 'page' : 'cpt';
+}
+
+/**
+ * Whitelist the SEO plugin choice so only known integrations can persist.
+ */
+function betterseo_sanitize_seo_choice($value) {
+	$allowed = array('rankmath', 'yoast', 'seopress', 'aioseo');
+	return in_array($value, $allowed, true) ? $value : 'rankmath';
 }
 
 /**
@@ -1004,7 +1019,7 @@ function betterseo_truncate_text($text, $max = 160) {
 	if ($space !== false && $space > $max * 0.6) {
 		$cut = mb_substr($cut, 0, $space);
 	}
-	return rtrim($cut, " ,.;:-") . '…';
+	return rtrim($cut, " ,.;:-") . 'â€¦';
 }
 
 /**
@@ -1069,9 +1084,9 @@ function betterseo_c7_get_collection_meta($slug) {
  * Build a CollectionPage + ItemList schema array for a Commerce7 collection.
  *
  * Hybrid: when a real collection $slug reaches PHP, lists that collection's
- * products (precise). When it does not — e.g. the Redirection rule
+ * products (precise). When it does not â€” e.g. the Redirection rule
  * (/collection/.+ -> /collection/, "pass") strips the sub-slug before PHP, so
- * every /collection/* URL renders the same /collection/ page — it falls back to
+ * every /collection/* URL renders the same /collection/ page â€” it falls back to
  * the full web-available catalog served identically on every collection URL.
  * Paginated, capped, and cached ~2h (per tenant+slug precise, per tenant for all).
  *
@@ -1638,6 +1653,16 @@ function gorilion_seo_switcher_options_page()
                             <input type="radio" name="gorilion_seo_switcher_choice" value="yoast" <?php checked($choice, 'yoast'); ?>>
                             Yoast SEO
                         </label>
+                        <br/>
+                        <label>
+                            <input type="radio" name="gorilion_seo_switcher_choice" value="seopress" <?php checked($choice, 'seopress'); ?>>
+                            SEOPress
+                        </label>
+                        <br/>
+                        <label>
+                            <input type="radio" name="gorilion_seo_switcher_choice" value="aioseo" <?php checked($choice, 'aioseo'); ?>>
+                            All in One SEO
+                        </label>
                     </td>
                 </tr>
                 <tr valign="top">
@@ -1657,7 +1682,7 @@ function gorilion_seo_switcher_options_page()
                     <th scope="row">Commerce7 App Key</th>
                     <td>
                         <input type="hidden" name="betterseo_c7_app_key_encrypted" value="" />
-                        <input type="password" name="betterseo_c7_app_key" value="" autocomplete="off" placeholder="<?php echo get_option('betterseo_c7_app_key_encrypted') ? esc_attr__('••••••••••• (saved)', 'gorilion-seo-switcher') : esc_attr__('Paste your Commerce7 App Secret Key', 'gorilion-seo-switcher'); ?>" />
+                        <input type="password" name="betterseo_c7_app_key" value="" autocomplete="off" placeholder="<?php echo get_option('betterseo_c7_app_key_encrypted') ? esc_attr__('â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢ (saved)', 'gorilion-seo-switcher') : esc_attr__('Paste your Commerce7 App Secret Key', 'gorilion-seo-switcher'); ?>" />
                         <?php if (betterseo_c7_get_app_key()) : ?>
                             <p style="color:green;">&#10003; <?php esc_html_e('Admin API active', 'gorilion-seo-switcher'); ?></p>
                         <?php endif; ?>
@@ -1779,588 +1804,265 @@ function betterseo_missing_request_notice()
  */
 add_action('plugins_loaded', 'gorilion_seo_switcher_inject_functions');
 
+/**
+ * Dispatch to the selected SEO plugin integration module.
+ * Each module lives in inc/seo-<plugin>.php and exposes betterseo_seo_<plugin>_init().
+ */
 function gorilion_seo_switcher_inject_functions()
 {
 	$choice = get_option('gorilion_seo_switcher_choice', 'rankmath');
-	$platform = get_option('betterseo_platform', 'commerce7');
 
-	if ($choice === 'rankmath') {
-		// --------------------------------------------------
-		// RANK MATH CODE BLOCK
-		// --------------------------------------------------
+	$map = array(
+		'rankmath' => 'betterseo_seo_rankmath_init',
+		'yoast'    => 'betterseo_seo_yoast_init',
+		'seopress' => 'betterseo_seo_seopress_init',
+		'aioseo'   => 'betterseo_seo_aioseo_init',
+	);
 
-		add_action('wp_head', 'rankmath_disable_features', 1);
-
-		function rankmath_disable_features()
-		{
-			global $post;
-			// Safety check: $post might be null on some pages.
-			if (!is_object($post)) {
-				return;
-			}
-
-			$ecellar_shop_path = get_option('betterseo_ecellar_shop_path', '');
-			if (
-				$post->post_type === 'c7_product' ||
-				$post->post_type === 'ecellar_product' ||
-				$post->post_name === 'product' ||
-				$post->post_name === 'collection' ||
-				( ! empty($ecellar_shop_path) && $post->post_name === $ecellar_shop_path )
-			) {
-				remove_all_actions('rank_math/head');
-			}
-		}
-
-		// Per-collection title / description / self canonical for Commerce7
-		// collection pages. Rank Math's head output is removed on the `collection`
-		// page (see rankmath_disable_features), so the title goes through the
-		// document-title filters and the meta tags are printed here. Only for a
-		// real slug: the bare /collection/ page is left untouched.
-		add_action('wp', 'betterseo_setup_rankmath_collection_meta');
-		function betterseo_setup_rankmath_collection_meta() {
-			global $post;
-			if (!is_object($post) || $post->post_name !== 'collection') {
-				return;
-			}
-			if (get_option('betterseo_platform', 'commerce7') !== 'commerce7') {
-				return;
-			}
-
-			// Rank Math prints <title> inside `rank_math/head`, which is removed on
-			// this page, so the title must be printed here. Skip it when WordPress
-			// core still renders its own title tag, to avoid a duplicate.
-			add_action('wp_head', 'betterseo_print_rankmath_collection_title', 2);
-
-			$meta = betterseo_c7_get_collection_meta(get_query_var('collection_slug'));
-			if (!is_array($meta)) {
-				return;
-			}
-
-			$title = $meta['title'];
-			add_filter('rank_math/frontend/title', function () use ($title) { return $title; }, PHP_INT_MAX);
-			add_filter('pre_get_document_title', function () use ($title) { return $title; }, PHP_INT_MAX);
-
-			// Avoid a second canonical from WordPress core.
-			remove_action('wp_head', 'rel_canonical');
-
-			add_action('wp_head', function () use ($meta) {
-				echo "\n<!-- BetterSEO collection meta :: VERSION " . BETTERSEO_VERSION . " :: RANKMATH -->\n";
-				if ($meta['description'] !== '') {
-					echo '<meta name="description" content="' . esc_attr($meta['description']) . "\" />\n";
-				}
-				echo '<link rel="canonical" href="' . esc_url($meta['url']) . "\" />\n";
-				echo "<meta property=\"og:type\" content=\"website\" />\n";
-				echo '<meta property="og:title" content="' . esc_attr($meta['title']) . "\" />\n";
-				if ($meta['description'] !== '') {
-					echo '<meta property="og:description" content="' . esc_attr($meta['description']) . "\" />\n";
-				}
-				echo '<meta property="og:url" content="' . esc_url($meta['url']) . "\" />\n";
-				echo '<meta property="og:site_name" content="' . esc_attr(get_bloginfo('name')) . "\" />\n";
-			}, 2);
-		}
-
-		function betterseo_print_rankmath_collection_title() {
-			if (has_action('wp_head', '_wp_render_title_tag')) {
-				return;
-			}
-			// wp_get_document_title() already escapes its output.
-			echo '<title>' . wp_get_document_title() . "</title>\n";
-		}
-
-		// Custom sitemap provider: only needed in legacy PAGE mode or non-Commerce7 platforms.
-		// In CPT + Commerce7 mode, RankMath indexes c7_product posts natively.
-		if ( betterseo_get_mode() !== 'cpt' || get_option('betterseo_platform', 'commerce7') !== 'commerce7' ) {
-
-			// Load the Custom provider class only if Rank Math's interface exists.
-			add_action('init', function () {
-				if (interface_exists('\RankMath\Sitemap\Providers\Provider')) {
-					$provider_file = plugin_dir_path(__FILE__) . 'inc/rankmath-custom-sitemap.php';
-					if (file_exists($provider_file)) {
-						require_once $provider_file;
-					}
-				}
-			}, 1);
-
-			// Register the provider; fall back silently if anything fails.
-			add_filter('rank_math/sitemap/providers', function ($providers) {
-				if (class_exists('\RankMath\Sitemap\Providers\Custom')) {
-					try {
-						$providers['custom'] = new \RankMath\Sitemap\Providers\Custom();
-					} catch (\Throwable $e) {
-						// Keep Rank Math defaults if instantiation fails.
-					}
-				}
-				return $providers;
-			}, 50);
-
-			// Disable sitemap caching during testing to force a fresh index build.
-			add_filter('rank_math/sitemap/enable_caching', '__return_false');
-
-		}
-
-
-		add_action('wp_head', 'gorilion_opengraph_rankmath');
-
-		function gorilion_opengraph_rankmath()
-		{
-			global $post;
-			if (!is_object($post)) {
-				return;
-			}
-
-			$mode = betterseo_get_mode();
-	
-			if ($post->post_name === 'product' || $post->post_name === 'shop' || $post->post_type === 'c7_product') {
-				add_filter('wpseo_canonical', '__return_false');
-			}
-
-			// Get the request URL to determine slug.
-			$request_url = filter_var($_SERVER['REQUEST_URI'], FILTER_SANITIZE_URL);
-			$request_url = trim($request_url, '/');
-			$parts = explode('/', $request_url);
-			$result = end($parts);
-
-			if (!$result || $result === '' || $result === 'product' || $post->post_name == "product-detail" || $post->post_name == "shop") {
-				$redirect_url = isset($_SERVER['REDIRECT_URL']) ? $_SERVER['REDIRECT_URL'] : '';
-				$redirect_url = trim($redirect_url, '/');
-				$parts2 = explode('/', $redirect_url);
-				$result = end($parts2);
-			}
-			if (!$result || $result === '' || $result === 'product' || $post->post_name == "product-detail" || $post->post_name == "shop") {
-				if (is_admin()) {
-					add_action('admin_notices', 'betterseo_missing_request_notice');
-				}
-			}
-
-			// Platform check (only run Commerce7 blocks if platform is commerce7)
-			$betterseo_platform = get_option('betterseo_platform');
-
-			// If it's a "collection" page (Commerce7 only).
-			if ($betterseo_platform === 'commerce7' && $post->post_name === 'collection') {
-				// Hard gate: the per-collection list is driven ONLY by the
-				// `collection_slug` query var, which exists only when the new rewrite
-				// rule resolved the URL (i.e. the new routing is installed). No query
-				// var -> empty slug -> the builder serves the full catalog, preserving
-				// the legacy behavior on sites that kept their Redirection rule.
-				$collection_slug = get_query_var('collection_slug');
-				if (!is_string($collection_slug)) {
-					$collection_slug = '';
-				}
-				$collection_schema = betterseo_c7_build_collection_itemlist($collection_slug);
-				if (is_array($collection_schema)) {
-					$collection_schema = array_merge(array('@context' => 'https://schema.org'), $collection_schema);
-					echo '<script type="application/ld+json">' . wp_json_encode($collection_schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "</script>\n";
-				}
-			}
-
-			// If it's a product page (Commerce7 only).
-			if ($betterseo_platform === 'commerce7' && ($post->post_type === 'c7_product' || $post->post_name === 'product')) {
-				$tenant_id = get_option('betterseo_tenant_id', 'default-tenant-id');
-				$url = 'https://api.commerce7.com/v1/product/slug/' . $result . '/for-web';
-				$headers = array('tenant: ' . $tenant_id);
-
-				$curl = curl_init($url);
-				curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
-				curl_setopt($curl, CURLOPT_HTTPHEADER, $headers);
-
-				$responseData = curl_exec($curl);
-				if ($responseData === false || empty($responseData)) {
-					$error = curl_error($curl);
-					echo 'Error from curl: ' . esc_html($error);
-				} else {
-					curl_close($curl);
-					$response = json_decode($responseData);
-				}
-
-				// Avoid warnings if data doesn't exist.
-				$pricing = betterseo_c7_resolve_variant_pricing(isset($response->variants[0]) ? $response->variants[0] : null);
-				$price = $pricing['price'];
-				$description = isset($response->seo->description) ? $response->seo->description : '';
-				$wine = isset($response->wine) ? $response->wine : array();
-				$title = isset($response->seo->title) ? $response->seo->title : '';
-				$sku = isset($response->variants[0]->sku) ? $response->variants[0]->sku : '';
-				$img = isset($response->image) ? $response->image : '';
-
-				$keywords = implode(',', array($title, $sku, implode(',', (array) $wine)));
-				$full_url = 'https://' . rtrim($_SERVER['HTTP_HOST'], '/') . '/' . $request_url;
-				$site_title = get_bloginfo('name');
-
-				echo '<!-- BetterSEO meta :: VERSION ' . BETTERSEO_VERSION . ' :: RANKMATH -->';
-				echo '<title>' . $title . "</title>\n";
-				echo '<meta name="description" content="' . $description . "\"/>\n";
-				echo '<meta name="keywords" content="' . $keywords . "\">\n";
-				echo '<link rel="canonical" href="' . esc_url($full_url) . "\"/>\n";
-				if ($post->post_type === 'c7_product') {
-					$available_to = get_post_meta($post->ID, '_c7_security_available_to', true);
-					if ($available_to && $available_to !== 'Public') {
-						echo '<meta name="robots" content="noindex,follow"/>' . "\n";
-					}
-				}
-				$og = betterseo_get_c7_og_data_for_post($post, array(
-					'title'       => $title,
-					'description' => $description,
-					'image'       => $img,
-				));
-				if (is_array($og)) {
-					if (!empty($og['title'])) {
-						$title = $og['title'];
-					}
-					if (!empty($og['description'])) {
-						$description = $og['description'];
-					}
-					if (!empty($og['image'])) {
-						$img = $og['image'];
-					}
-				}
-				echo "<meta property=\"og:type\" content=\"product\" />\n";
-				echo '<meta property="og:title" content="' . $title . "\"/>\n";
-				echo '<meta property="og:description" content="' . $description . "\"/>\n";
-				echo '<meta property="og:image" content="' . esc_url($img) . "\"/>\n";
-				echo '<meta property="og:url" content="' . esc_url($full_url) . "\"/>\n";
-				echo '<meta property="og:site_name" content="' . esc_attr($site_title) . "\" />\n";
-				echo "<meta name=\"twitter:card\" content=\"summary_large_image\" />\n";
-
-				// Meta catalog requires a unique item id: SKU, falling back to the Commerce7 product id.
-				$item_id = $sku !== '' ? (string) $sku : (isset($response->id) ? (string) $response->id : '');
-				if ($item_id !== '') {
-					echo '<meta property="product:retailer_item_id" content="' . esc_attr($item_id) . "\" />\n";
-				}
-
-				// Meta catalog (OpenGraph): price = full price, sale_price = discounted price.
-				if ($price !== '') {
-					$og_full_price = $pricing['regular_price'] !== '' ? $pricing['regular_price'] : $price;
-					echo '<meta property="product:price:amount" content="' . esc_attr(number_format((float) $og_full_price, 2, '.', '')) . "\" />\n";
-					echo "<meta property=\"product:price:currency\" content=\"USD\" />\n";
-					if ($pricing['regular_price'] !== '') {
-						echo '<meta property="product:sale_price:amount" content="' . esc_attr(number_format((float) $price, 2, '.', '')) . "\" />\n";
-						echo "<meta property=\"product:sale_price:currency\" content=\"USD\" />\n";
-					}
-				}
-
-				// Google merchant listing: price = what the customer pays, strikethrough = regular price.
-				$offer = [
-					'@type'         => 'Offer',
-					'priceCurrency' => 'USD',
-					'price'         => $price,
-				];
-				$strikethrough = betterseo_offer_strikethrough_spec($pricing['regular_price']);
-				if ($strikethrough !== null) {
-					$offer['priceSpecification'] = $strikethrough;
-				}
-
-				echo '<script type="application/ld+json">' . wp_json_encode( [
-								'@context'    => 'http://schema.org',
-								'@type'       => 'Product',
-								'productID'   => $item_id,
-								'sku'         => (string) $sku,
-								'name'        => $title,
-								'image'       => esc_url( $img ),
-								'description' => $description,
-								'brand'       => [
-									'@type' => 'Brand',
-									'name'  => $site_title,
-									'logo'  => esc_url( wp_get_attachment_image_src( get_theme_mod( 'custom_logo' ), 'full' )[0] ),
-								],
-								'offers'      => $offer,
-							], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . '</script>';
-			}
-		}
-	} else {
-		// --------------------------------------------------
-		// YOAST SEO CODE BLOCK
-		// --------------------------------------------------
-		add_action('wp', 'betterseo_setup_yoast_product_overrides');
-
-		add_action('wp', 'betterseo_setup_yoast_collection_schema');
-		function betterseo_setup_yoast_collection_schema() {
-			global $post;
-			if (!is_object($post) || $post->post_name !== 'collection') {
-				return;
-			}
-			if (get_option('betterseo_platform', 'commerce7') !== 'commerce7') {
-				return;
-			}
-
-			// Hard gate: drive the per-collection list ONLY from the `collection_slug`
-			// query var (set only by the new rewrite rule). No query var -> empty slug
-			// -> full catalog, preserving legacy behavior on sites still using the
-			// Redirection pass-through rule.
-			$slug = get_query_var('collection_slug');
-			if (!is_string($slug)) {
-				$slug = '';
-			}
-
-			// Per-collection title / description / self canonical, taken from the
-			// Commerce7 collection. Only for a real slug: the bare /collection/ page
-			// keeps Yoast's own meta.
-			$meta = betterseo_c7_get_collection_meta($slug);
-			if (is_array($meta)) {
-				$title       = $meta['title'];
-				$description = $meta['description'];
-				$url         = $meta['url'];
-
-				add_filter('wpseo_title', function () use ($title) { return $title; }, 99);
-				add_filter('wpseo_opengraph_title', function () use ($title) { return $title; }, 99);
-				add_filter('wpseo_canonical', function () use ($url) { return $url; }, 99);
-				add_filter('wpseo_opengraph_url', function () use ($url) { return $url; }, 99);
-				if ($description !== '') {
-					add_filter('wpseo_metadesc', function () use ($description) { return $description; }, 99);
-					add_filter('wpseo_opengraph_desc', function () use ($description) { return $description; }, 99);
-				}
-			}
-
-			add_filter('wpseo_schema_graph_pieces', function( $pieces, $context ) use ( $slug ) {
-				$schema = betterseo_c7_build_collection_itemlist($slug);
-				if ( is_array($schema) ) {
-					$pieces[] = new BetterSEO_Product_Schema_Piece($schema);
-				}
-				return $pieces;
-			}, 99, 2);
-		}
-
-		function betterseo_setup_yoast_product_overrides() {
-			global $post;
-			if (!is_singular('c7_product')) {
-				return;
-			}
-			if (get_option('betterseo_platform', 'commerce7') !== 'commerce7') {
-				return;
-			}
-
-			add_filter('wpseo_title', 'betterseo_yoast_product_title', 99);
-			add_filter('wpseo_metadesc', 'betterseo_yoast_product_metadesc', 99);
-			add_filter('wpseo_opengraph_title', 'betterseo_yoast_product_og_title', 99);
-			add_filter('wpseo_opengraph_desc', 'betterseo_yoast_product_og_desc', 99);
-			add_filter('wpseo_opengraph_image', 'betterseo_yoast_product_og_image', 99);
-			add_filter('wpseo_twitter_image', 'betterseo_yoast_product_og_image', 99);
-			add_action('wpseo_add_opengraph_images', 'betterseo_yoast_product_add_og_image');
-			add_filter('wpseo_robots', 'betterseo_yoast_product_robots', 99);
-
-			$captured_post = $post;
-			add_filter('wpseo_schema_graph_pieces', function( $pieces, $context ) use ( $captured_post ) {
-				$seo = betterseo_resolve_c7_product_seo_for_schema( $captured_post );
-				if ( ! is_array( $seo ) || empty( $seo['title'] ) ) {
-					return $pieces;
-				}
-
-				$permalink = get_permalink( $captured_post );
-				$schema    = array(
-					'@type'            => 'Product',
-					'@id'              => $permalink . '#product',
-					'name'             => $seo['title'],
-					'url'              => $permalink,
-					'mainEntityOfPage' => $permalink,
-					'brand'            => array(
-						'@type' => 'Brand',
-						'name'  => get_bloginfo( 'name' ),
-					),
-				);
-
-				if ( ! empty( $seo['description'] ) ) {
-					$schema['description'] = html_entity_decode( $seo['description'], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-				}
-				if ( ! empty( $seo['image'] ) ) {
-					$schema['image'] = $seo['image'];
-				}
-				if ( ! empty( $seo['sku'] ) ) {
-					$schema['sku'] = $seo['sku'];
-				}
-				if ( $seo['price'] !== '' ) {
-					$schema['offers'] = array(
-						'@type'         => 'Offer',
-						'@id'           => $permalink . '#offer',
-						'url'           => $permalink,
-						'priceCurrency' => 'USD',
-						'price'         => (string) $seo['price'],
-						'availability'  => 'https://schema.org/InStock',
-					);
-					$strikethrough = betterseo_offer_strikethrough_spec(isset($seo['regular_price']) ? $seo['regular_price'] : '');
-					if ($strikethrough !== null) {
-						$schema['offers']['priceSpecification'] = $strikethrough;
-					}
-				}
-
-				$pieces[] = new BetterSEO_Product_Schema_Piece( $schema );
-				return $pieces;
-			}, 99, 2 );
-		}
-
-		function betterseo_get_c7_product_seo_data_for_post($post) {
-			if (!($post instanceof WP_Post)) {
-				return null;
-			}
-			$tenant_id = get_option('betterseo_tenant_id', '');
-			if (empty($tenant_id)) {
-				return null;
-			}
-			$slug = $post->post_name;
-			if (empty($slug)) {
-				return null;
-			}
-
-			$cache_key = 'betterseo_c7_seo_' . md5($tenant_id . '|' . $slug);
-			$cached = get_transient($cache_key);
-			if (is_array($cached)) {
-				return $cached;
-			}
-
-			$url = 'https://api.commerce7.com/v1/product/slug/' . urlencode($slug) . '/for-web';
-			$response = wp_remote_get($url, array(
-				'timeout' => 10,
-				'headers' => array('tenant' => $tenant_id),
-			));
-			if (is_wp_error($response)) {
-				return null;
-			}
-			$code = wp_remote_retrieve_response_code($response);
-			$body = wp_remote_retrieve_body($response);
-			if ((int) $code !== 200 || empty($body)) {
-				return null;
-			}
-			$data = json_decode($body, true);
-			if (!is_array($data)) {
-				return null;
-			}
-
-			$title = '';
-			if (!empty($data['seo']['title'])) {
-				$title = (string) $data['seo']['title'];
-			} elseif (!empty($data['title'])) {
-				$title = (string) $data['title'];
-			}
-
-			$desc = '';
-			if (!empty($data['seo']['description'])) {
-				$desc = (string) $data['seo']['description'];
-			}
-
-			$img = '';
-			if (!empty($data['image'])) {
-				$img = (string) $data['image'];
-			} elseif (!empty($data['images'][0]['src'])) {
-				$img = (string) $data['images'][0]['src'];
-			} elseif (!empty($data['images'][0]['url'])) {
-				$img = (string) $data['images'][0]['url'];
-			}
-
-			$pricing = betterseo_c7_resolve_variant_pricing(isset($data['variants'][0]) ? $data['variants'][0] : null);
-
-			$sku = '';
-			if (!empty($data['variants'][0]['sku'])) {
-				$sku = (string) $data['variants'][0]['sku'];
-			}
-
-			$result = array(
-				'title'         => $title,
-				'description'   => $desc,
-				'image'         => $img,
-				'price'         => $pricing['price'],
-				'regular_price' => $pricing['regular_price'],
-				'sku'           => $sku,
-			);
-			set_transient($cache_key, $result, 10 * MINUTE_IN_SECONDS);
-			return $result;
-		}
-
-		function betterseo_yoast_product_title($current) {
-			global $post;
-			$seo = betterseo_get_c7_product_seo_data_for_post($post);
-			if (is_array($seo) && !empty($seo['title'])) {
-				return $seo['title'];
-			}
-			return $current;
-		}
-
-		function betterseo_yoast_product_metadesc($current) {
-			global $post;
-			$seo = betterseo_get_c7_product_seo_data_for_post($post);
-			if (is_array($seo) && !empty($seo['description'])) {
-				return $seo['description'];
-			}
-			return $current;
-		}
-
-		function betterseo_yoast_product_for_web_og_context($post) {
-			$seo = betterseo_get_c7_product_seo_data_for_post($post);
-			if (!is_array($seo)) {
-				return array('title' => '', 'description' => '', 'image' => '');
-			}
-			return array(
-				'title'       => isset($seo['title']) ? $seo['title'] : '',
-				'description' => isset($seo['description']) ? $seo['description'] : '',
-				'image'       => isset($seo['image']) ? $seo['image'] : '',
-			);
-		}
-
-		function betterseo_yoast_product_og_title($current) {
-			global $post;
-			$for_web = betterseo_yoast_product_for_web_og_context($post);
-			$og = betterseo_get_c7_og_data_for_post($post, $for_web);
-			if (is_array($og) && !empty($og['title'])) {
-				return $og['title'];
-			}
-			if (!empty($for_web['title'])) {
-				return $for_web['title'];
-			}
-			return $current;
-		}
-
-		function betterseo_yoast_product_og_desc($current) {
-			global $post;
-			$for_web = betterseo_yoast_product_for_web_og_context($post);
-			$og = betterseo_get_c7_og_data_for_post($post, $for_web);
-			if (is_array($og) && !empty($og['description'])) {
-				return $og['description'];
-			}
-			if (!empty($for_web['description'])) {
-				return $for_web['description'];
-			}
-			return $current;
-		}
-
-		function betterseo_yoast_product_og_image($current) {
-			global $post;
-			$for_web = betterseo_yoast_product_for_web_og_context($post);
-			$og = betterseo_get_c7_og_data_for_post($post, $for_web);
-			if (is_array($og) && !empty($og['image'])) {
-				return $og['image'];
-			}
-			if (!empty($for_web['image'])) {
-				return $for_web['image'];
-			}
-			return $current;
-		}
-
-		// Yoast only runs wpseo_opengraph_image on images it already found, so
-		// products without a featured image need the image added explicitly.
-		function betterseo_yoast_product_add_og_image($image_container) {
-			if (!is_object($image_container) || !method_exists($image_container, 'add_image_by_url')) {
-				return;
-			}
-			if (method_exists($image_container, 'has_images') && $image_container->has_images()) {
-				return;
-			}
-			$url = betterseo_yoast_product_og_image('');
-			if (empty($url)) {
-				return;
-			}
-			$image_container->add_image_by_url($url);
-		}
-
-		function betterseo_yoast_product_robots($robots) {
-			global $post;
-			if (!($post instanceof WP_Post) || $post->post_type !== 'c7_product') {
-				return $robots;
-			}
-			$available_to = get_post_meta($post->ID, '_c7_security_available_to', true);
-			if ($available_to && $available_to !== 'Public') {
-				return 'noindex,follow';
-			}
-			return $robots;
-		}
-
+	$init = isset($map[$choice]) ? $map[$choice] : $map['rankmath'];
+	if (function_exists($init)) {
+		call_user_func($init);
 	}
-};
+}
+
+/**
+ * ------------------------------------------------------------------
+ * SHARED COMMERCE7 HEAD RENDERERS (SEO-plugin agnostic)
+ * ------------------------------------------------------------------
+ * Reused across the SEO plugin modules so the emitted meta + OpenGraph +
+ * JSON-LD is identical regardless of which SEO plugin is active. Rank Math
+ * and Yoast own their collection title/meta (each needs its own title
+ * filters); SEOPress and AIOSEO fully suppress their plugin and route both
+ * product and collection output through betterseo_setup_c7_managed_head().
+ */
+
+/**
+ * Is the current post a page BetterSEO manages (so the active SEO plugin's
+ * native output should be suppressed and replaced by ours)?
+ */
+function betterseo_is_managed_seo_page($post) {
+	if (!is_object($post)) {
+		return false;
+	}
+	$ecellar_shop_path = get_option('betterseo_ecellar_shop_path', '');
+	return (
+		$post->post_type === 'c7_product' ||
+		$post->post_type === 'ecellar_product' ||
+		$post->post_name === 'product' ||
+		$post->post_name === 'collection' ||
+		( ! empty($ecellar_shop_path) && $post->post_name === $ecellar_shop_path )
+	);
+}
+
+/**
+ * Resolve the trailing slug ($result) from REQUEST_URI, falling back to
+ * REDIRECT_URL, and surface the missing-request admin notice when neither
+ * yields a usable slug. Returns ['result' => ..., 'request_url' => ...].
+ */
+function betterseo_resolve_head_slug_context($post) {
+	$request_url = filter_var($_SERVER['REQUEST_URI'], FILTER_SANITIZE_URL);
+	$request_url = trim($request_url, '/');
+	$parts = explode('/', $request_url);
+	$result = end($parts);
+
+	if (!$result || $result === '' || $result === 'product' || $post->post_name == "product-detail" || $post->post_name == "shop") {
+		$redirect_url = isset($_SERVER['REDIRECT_URL']) ? $_SERVER['REDIRECT_URL'] : '';
+		$redirect_url = trim($redirect_url, '/');
+		$parts2 = explode('/', $redirect_url);
+		$result = end($parts2);
+	}
+	if (!$result || $result === '' || $result === 'product' || $post->post_name == "product-detail" || $post->post_name == "shop") {
+		if (is_admin()) {
+			add_action('admin_notices', 'betterseo_missing_request_notice');
+		}
+	}
+
+	return array('result' => $result, 'request_url' => $request_url);
+}
+
+/**
+ * Wire up our head output for a managed Commerce7 page, used by the
+ * suppress-style modules (SEOPress, AIOSEO) that fully disable their plugin.
+ * eCellar pages are left to inc/ecellar.php, which emits their meta itself.
+ *
+ * @param WP_Post $post
+ * @param string  $provider_label Tag written into the BetterSEO HTML comment.
+ */
+function betterseo_setup_c7_managed_head($post, $provider_label) {
+	if (get_option('betterseo_platform', 'commerce7') !== 'commerce7') {
+		return;
+	}
+
+	// Collection page: set the document title early, then print meta + schema.
+	if ($post->post_name === 'collection') {
+		$slug = get_query_var('collection_slug');
+		if (!is_string($slug)) {
+			$slug = '';
+		}
+		$meta = betterseo_c7_get_collection_meta($slug);
+		if (is_array($meta)) {
+			add_filter('pre_get_document_title', function () use ($meta) { return $meta['title']; }, PHP_INT_MAX);
+			remove_action('wp_head', 'rel_canonical');
+		}
+		add_action('wp_head', function () use ($meta, $slug, $provider_label) {
+			betterseo_render_c7_collection_head($meta, $slug, $provider_label);
+		}, 2);
+		return;
+	}
+
+	// Product page.
+	if ($post->post_type === 'c7_product' || $post->post_name === 'product') {
+		add_action('wp_head', function () use ($post, $provider_label) {
+			$context = betterseo_resolve_head_slug_context($post);
+			betterseo_render_c7_product_head($post, $context['result'], $context['request_url'], $provider_label);
+		}, 2);
+	}
+}
+
+/**
+ * Echo collection title meta / OpenGraph (when meta is available) plus the
+ * CollectionPage/ItemList JSON-LD. Used by the suppress-style modules; the
+ * document <title> is handled by a pre_get_document_title filter, so no
+ * <title> tag is printed here to avoid a duplicate.
+ */
+function betterseo_render_c7_collection_head($meta, $slug, $provider_label) {
+	if (is_array($meta)) {
+		echo "\n<!-- BetterSEO collection meta :: VERSION " . BETTERSEO_VERSION . " :: " . $provider_label . " -->\n";
+		if ($meta['description'] !== '') {
+			echo '<meta name="description" content="' . esc_attr($meta['description']) . "\" />\n";
+		}
+		echo '<link rel="canonical" href="' . esc_url($meta['url']) . "\" />\n";
+		echo "<meta property=\"og:type\" content=\"website\" />\n";
+		echo '<meta property="og:title" content="' . esc_attr($meta['title']) . "\" />\n";
+		if ($meta['description'] !== '') {
+			echo '<meta property="og:description" content="' . esc_attr($meta['description']) . "\" />\n";
+		}
+		echo '<meta property="og:url" content="' . esc_url($meta['url']) . "\" />\n";
+		echo '<meta property="og:site_name" content="' . esc_attr(get_bloginfo('name')) . "\" />\n";
+	}
+
+	$collection_schema = betterseo_c7_build_collection_itemlist($slug);
+	if (is_array($collection_schema)) {
+		$collection_schema = array_merge(array('@context' => 'https://schema.org'), $collection_schema);
+		echo '<script type="application/ld+json">' . wp_json_encode($collection_schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "</script>\n";
+	}
+}
+
+/**
+ * Echo the full product head (title, meta, OpenGraph, Product JSON-LD) for a
+ * Commerce7 product page, fetched live from the /for-web endpoint. Shared by
+ * the Rank Math, SEOPress and AIOSEO modules.
+ */
+function betterseo_render_c7_product_head($post, $result, $request_url, $provider_label = 'RANKMATH') {
+	$tenant_id = get_option('betterseo_tenant_id', 'default-tenant-id');
+	$url = 'https://api.commerce7.com/v1/product/slug/' . $result . '/for-web';
+	$headers = array('tenant: ' . $tenant_id);
+
+	$curl = curl_init($url);
+	curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
+	curl_setopt($curl, CURLOPT_HTTPHEADER, $headers);
+
+	$responseData = curl_exec($curl);
+	if ($responseData === false || empty($responseData)) {
+		$error = curl_error($curl);
+		echo 'Error from curl: ' . esc_html($error);
+	} else {
+		curl_close($curl);
+		$response = json_decode($responseData);
+	}
+
+	// Avoid warnings if data doesn't exist.
+	$pricing = betterseo_c7_resolve_variant_pricing(isset($response->variants[0]) ? $response->variants[0] : null);
+	$price = $pricing['price'];
+	$description = isset($response->seo->description) ? $response->seo->description : '';
+	$wine = isset($response->wine) ? $response->wine : array();
+	$title = isset($response->seo->title) ? $response->seo->title : '';
+	$sku = isset($response->variants[0]->sku) ? $response->variants[0]->sku : '';
+	$img = isset($response->image) ? $response->image : '';
+
+	$keywords = implode(',', array($title, $sku, implode(',', (array) $wine)));
+	$full_url = 'https://' . rtrim($_SERVER['HTTP_HOST'], '/') . '/' . $request_url;
+	$site_title = get_bloginfo('name');
+
+	echo '<!-- BetterSEO meta :: VERSION ' . BETTERSEO_VERSION . ' :: ' . $provider_label . ' -->';
+	echo '<title>' . $title . "</title>\n";
+	echo '<meta name="description" content="' . $description . "\"/>\n";
+	echo '<meta name="keywords" content="' . $keywords . "\">\n";
+	echo '<link rel="canonical" href="' . esc_url($full_url) . "\"/>\n";
+	if ($post->post_type === 'c7_product') {
+		$available_to = get_post_meta($post->ID, '_c7_security_available_to', true);
+		if ($available_to && $available_to !== 'Public') {
+			echo '<meta name="robots" content="noindex,follow"/>' . "\n";
+		}
+	}
+	$og = betterseo_get_c7_og_data_for_post($post, array(
+		'title'       => $title,
+		'description' => $description,
+		'image'       => $img,
+	));
+	if (is_array($og)) {
+		if (!empty($og['title'])) {
+			$title = $og['title'];
+		}
+		if (!empty($og['description'])) {
+			$description = $og['description'];
+		}
+		if (!empty($og['image'])) {
+			$img = $og['image'];
+		}
+	}
+	echo "<meta property=\"og:type\" content=\"product\" />\n";
+	echo '<meta property="og:title" content="' . $title . "\"/>\n";
+	echo '<meta property="og:description" content="' . $description . "\"/>\n";
+	echo '<meta property="og:image" content="' . esc_url($img) . "\"/>\n";
+	echo '<meta property="og:url" content="' . esc_url($full_url) . "\"/>\n";
+	echo '<meta property="og:site_name" content="' . esc_attr($site_title) . "\" />\n";
+	echo "<meta name=\"twitter:card\" content=\"summary_large_image\" />\n";
+
+	// Meta catalog requires a unique item id: SKU, falling back to the Commerce7 product id.
+	$item_id = $sku !== '' ? (string) $sku : (isset($response->id) ? (string) $response->id : '');
+	if ($item_id !== '') {
+		echo '<meta property="product:retailer_item_id" content="' . esc_attr($item_id) . "\" />\n";
+	}
+
+	// Meta catalog (OpenGraph): price = full price, sale_price = discounted price.
+	if ($price !== '') {
+		$og_full_price = $pricing['regular_price'] !== '' ? $pricing['regular_price'] : $price;
+		echo '<meta property="product:price:amount" content="' . esc_attr(number_format((float) $og_full_price, 2, '.', '')) . "\" />\n";
+		echo "<meta property=\"product:price:currency\" content=\"USD\" />\n";
+		if ($pricing['regular_price'] !== '') {
+			echo '<meta property="product:sale_price:amount" content="' . esc_attr(number_format((float) $price, 2, '.', '')) . "\" />\n";
+			echo "<meta property=\"product:sale_price:currency\" content=\"USD\" />\n";
+		}
+	}
+
+	// Google merchant listing: price = what the customer pays, strikethrough = regular price.
+	$offer = [
+		'@type'         => 'Offer',
+		'priceCurrency' => 'USD',
+		'price'         => $price,
+	];
+	$strikethrough = betterseo_offer_strikethrough_spec($pricing['regular_price']);
+	if ($strikethrough !== null) {
+		$offer['priceSpecification'] = $strikethrough;
+	}
+
+	echo '<script type="application/ld+json">' . wp_json_encode( [
+					'@context'    => 'http://schema.org',
+					'@type'       => 'Product',
+					'productID'   => $item_id,
+					'sku'         => (string) $sku,
+					'name'        => $title,
+					'image'       => esc_url( $img ),
+					'description' => $description,
+					'brand'       => [
+						'@type' => 'Brand',
+						'name'  => $site_title,
+						'logo'  => esc_url( wp_get_attachment_image_src( get_theme_mod( 'custom_logo' ), 'full' )[0] ),
+					],
+					'offers'      => $offer,
+				], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) . '</script>';
+}
 
 
 
