@@ -819,6 +819,14 @@ function gorilion_opengraph_ecellar() {
 		return;
 	}
 
+	// Rank Math + eCellar CPT products integrate additively via
+	// betterseo_setup_rankmath_ecellar_product_overrides (Rank Math keeps its
+	// head/@graph, we only add the Product node). Skip the legacy hand-printed
+	// head here so there are no duplicate tags or a competing Product entity.
+	if ( $is_cpt && get_option( 'gorilion_seo_switcher_choice', 'rankmath' ) === 'rankmath' ) {
+		return;
+	}
+
 	$key = $ecellar_api_key;
 
 	// In CPT mode use get_queried_object() — $post is swapped by template_include
@@ -1047,6 +1055,242 @@ function gorilion_opengraph_ecellar() {
 		),
 	), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES );
 	echo '</script>' . PHP_EOL;
+}
+
+
+/* =====================================================================
+ * RANK MATH + ECELLAR: ADDITIVE PRODUCT INTEGRATION
+ * Mirrors the Commerce7 path (betterseo_setup_rankmath_product_overrides):
+ * Rank Math keeps rendering its head and sitewide @graph; we only override
+ * the fields we own and add our Product node. No remove_all_actions.
+ * ===================================================================== */
+
+/**
+ * Store currency for eCellar. The eCellar API exposes no currency field, so it
+ * is derived from the client's shipping country (/v1/client) via a small map,
+ * falling back to USD. Cached 12h (USD fallback cached briefly on failure).
+ */
+function betterseo_ecellar_get_currency() {
+	static $memo = null;
+	if ( $memo !== null ) {
+		return $memo;
+	}
+	$api_key = get_option( 'betterseo_ecellar_api_key', '' );
+	if ( empty( $api_key ) ) {
+		return $memo = 'USD';
+	}
+	$cache_key = 'betterseo_ecellar_currency_' . md5( $api_key );
+	$cached    = get_transient( $cache_key );
+	if ( is_string( $cached ) && $cached !== '' ) {
+		return $memo = $cached;
+	}
+
+	$map      = array( 'United States' => 'USD', 'Canada' => 'CAD', 'Australia' => 'AUD' );
+	$currency = '';
+	$resp     = wp_remote_get( 'https://public.ecellar-api.com/v1/client', array(
+		'timeout' => 10,
+		'headers' => array( 'X-API-Key' => $api_key, 'User-Agent' => 'WordPress' ),
+	) );
+	if ( ! is_wp_error( $resp ) && (int) wp_remote_retrieve_response_code( $resp ) === 200 ) {
+		$data    = json_decode( wp_remote_retrieve_body( $resp ), true );
+		$country = is_array( $data ) ? ( $data['shipping_country_name'] ?? '' ) : '';
+		if ( isset( $map[ $country ] ) ) {
+			$currency = $map[ $country ];
+		}
+	}
+
+	if ( $currency === '' ) {
+		set_transient( $cache_key, 'USD', 15 * MINUTE_IN_SECONDS );
+		return $memo = 'USD';
+	}
+	set_transient( $cache_key, $currency, 12 * HOUR_IN_SECONDS );
+	return $memo = $currency;
+}
+
+/**
+ * Normalized SEO data for an eCellar product post, from the eCellar API.
+ * Returns null when it cannot be resolved. Cached 10 minutes.
+ *
+ * @param WP_Post $post
+ * @return array|null title, description, image, price, sku, availability
+ */
+function betterseo_ecellar_resolve_product_seo( $post ) {
+	if ( ! ( $post instanceof WP_Post ) ) {
+		return null;
+	}
+	$api_key = get_option( 'betterseo_ecellar_api_key', '' );
+	if ( empty( $api_key ) ) {
+		return null;
+	}
+	$slug = get_post_meta( $post->ID, '_ecellar_slug', true );
+	if ( empty( $slug ) ) {
+		$slug = $post->post_name;
+	}
+	if ( empty( $slug ) ) {
+		return null;
+	}
+
+	$cache_key = 'betterseo_ecellar_seo_' . md5( $api_key . '|' . $slug );
+	$cached    = get_transient( $cache_key );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	$enc     = rawurlencode( $slug );
+	$headers = array(
+		'timeout' => 10,
+		'headers' => array( 'X-API-Key' => $api_key, 'User-Agent' => 'WordPress' ),
+	);
+
+	$pr = wp_remote_get( 'https://public.ecellar-api.com/v1/products/' . $enc, $headers );
+	if ( is_wp_error( $pr ) || (int) wp_remote_retrieve_response_code( $pr ) !== 200 ) {
+		return null;
+	}
+	$product = json_decode( wp_remote_retrieve_body( $pr ), true );
+	if ( ! is_array( $product ) ) {
+		return null;
+	}
+	if ( isset( $product[0] ) && is_array( $product[0] ) ) {
+		$product = $product[0];
+	}
+
+	$mr   = wp_remote_get( 'https://public.ecellar-api.com/v1/products/' . $enc . '/metadata', $headers );
+	$meta = ( ! is_wp_error( $mr ) && (int) wp_remote_retrieve_response_code( $mr ) === 200 )
+		? json_decode( wp_remote_retrieve_body( $mr ), true )
+		: array();
+	if ( ! is_array( $meta ) ) {
+		$meta = array();
+	}
+
+	$clean = function ( $val ) {
+		$val = html_entity_decode( (string) $val, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		$val = preg_replace( '/<\s*br\b[^>]*>/i', ' ', $val );
+		$val = wp_strip_all_tags( $val );
+		$val = preg_replace( '/\s+/u', ' ', $val );
+		return trim( str_replace( '"', '', $val ) );
+	};
+
+	$title = $clean( $meta['meta_title'] ?? ( $product['product_name'] ?? '' ) );
+	if ( $title === '' ) {
+		return null;
+	}
+	$desc   = mb_substr( $clean( $meta['meta_description'] ?? '' ), 0, 200 );
+	$img    = ! empty( $product['image_1'] ) ? (string) $product['image_1'] : (string) ( $product['header_image'] ?? '' );
+	$price  = ( isset( $product['price'] ) && is_numeric( $product['price'] ) ) ? (string) ( $product['price'] + 0 ) : '';
+	$sku    = isset( $product['SKU'] ) ? (string) $product['SKU'] : '';
+	$status = (string) ( $product['product_status'] ?? '' );
+	// Only an explicit non-Available status marks it out of stock; missing data stays InStock.
+	$availability = ( $status === '' || $status === 'Available' )
+		? 'https://schema.org/InStock'
+		: 'https://schema.org/OutOfStock';
+
+	$result = array(
+		'title'        => $title,
+		'description'  => $desc,
+		'image'        => $img,
+		'price'        => $price,
+		'sku'          => $sku,
+		'availability' => $availability,
+	);
+	set_transient( $cache_key, $result, 10 * MINUTE_IN_SECONDS );
+	return $result;
+}
+
+/**
+ * Integrate an eCellar product into Rank Math's native head and @graph.
+ * Only runs for Rank Math + eCellar single product pages.
+ */
+function betterseo_setup_rankmath_ecellar_product_overrides() {
+	if ( get_option( 'betterseo_platform', 'commerce7' ) !== 'ecellar' ) {
+		return;
+	}
+	if ( ! is_singular( 'ecellar_product' ) ) {
+		return;
+	}
+	$post = get_queried_object();
+	if ( ! ( $post instanceof WP_Post ) ) {
+		return;
+	}
+
+	$seo = betterseo_ecellar_resolve_product_seo( $post );
+	if ( ! is_array( $seo ) || empty( $seo['title'] ) ) {
+		return;
+	}
+
+	$permalink = get_permalink( $post );
+	$title     = $seo['title'];
+	$desc      = $seo['description'];
+	$image     = $seo['image'];
+
+	add_filter( 'rank_math/frontend/title', function () use ( $title ) { return $title; }, 99 );
+	add_filter( 'rank_math/frontend/canonical', function () use ( $permalink ) { return $permalink; }, 99 );
+	add_filter( 'rank_math/opengraph/type', function () { return 'product'; }, 99 );
+	add_filter( 'rank_math/opengraph/url', function () use ( $permalink ) { return $permalink; }, 99 );
+	if ( $desc !== '' ) {
+		add_filter( 'rank_math/frontend/description', function () use ( $desc ) { return $desc; }, 99 );
+	}
+	if ( $image !== '' ) {
+		add_filter( 'rank_math/opengraph/facebook/image', function () use ( $image ) { return $image; }, 99 );
+		add_filter( 'rank_math/opengraph/twitter/image', function () use ( $image ) { return $image; }, 99 );
+	}
+
+	add_filter( 'rank_math/json_ld', function ( $data, $jsonld ) use ( $seo, $permalink ) {
+		$product = array(
+			'@type'            => 'Product',
+			'@id'              => $permalink . '#product',
+			'name'             => $seo['title'],
+			'url'              => $permalink,
+			'mainEntityOfPage' => $permalink,
+			'brand'            => array(
+				'@type' => 'Brand',
+				'name'  => get_bloginfo( 'name' ),
+			),
+		);
+		if ( ! empty( $seo['description'] ) ) {
+			$product['description'] = $seo['description'];
+		}
+		if ( ! empty( $seo['image'] ) ) {
+			$product['image'] = $seo['image'];
+		}
+		if ( ! empty( $seo['sku'] ) ) {
+			$product['sku'] = $seo['sku'];
+		}
+		if ( $seo['price'] !== '' ) {
+			$product['offers'] = array(
+				'@type'         => 'Offer',
+				'@id'           => $permalink . '#offer',
+				'url'           => $permalink,
+				'priceCurrency' => betterseo_ecellar_get_currency(),
+				'price'         => (string) $seo['price'],
+				'availability'  => ! empty( $seo['availability'] ) ? $seo['availability'] : 'https://schema.org/InStock',
+			);
+		}
+		if ( isset( $product['offers'] ) ) {
+			$product['offers']['seller'] = array( '@id' => home_url( '/' ) . '#organization' );
+		}
+		$data['betterseo_product'] = $product;
+		$data = betterseo_rankmath_add_knowledge_graph( $data );
+		return $data;
+	}, 99, 2 );
+
+	// Meta/Facebook catalog tags (product:*). Rank Math does not emit these.
+	add_action( 'wp_head', function () use ( $seo ) {
+		$currency = betterseo_ecellar_get_currency();
+		$sku      = isset( $seo['sku'] ) ? (string) $seo['sku'] : '';
+		if ( $sku !== '' ) {
+			echo '<meta property="product:retailer_item_id" content="' . esc_attr( $sku ) . "\" />\n";
+		}
+		if ( $seo['price'] === '' ) {
+			return;
+		}
+		echo '<meta property="product:price:amount" content="' . esc_attr( number_format( (float) $seo['price'], 2, '.', '' ) ) . "\" />\n";
+		echo '<meta property="product:price:currency" content="' . esc_attr( $currency ) . "\" />\n";
+	}, 20 );
+}
+
+// Register only for Rank Math; the function self-guards platform + singular.
+if ( get_option( 'gorilion_seo_switcher_choice', 'rankmath' ) === 'rankmath' ) {
+	add_action( 'wp', 'betterseo_setup_rankmath_ecellar_product_overrides' );
 }
 
 
