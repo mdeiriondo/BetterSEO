@@ -8,11 +8,18 @@ if (!defined('ABSPATH')) {
  * RANK MATH SEO INTEGRATION
  * ------------------------------------------------------------------
  *
- * Suppresses Rank Math's native head output on BetterSEO-managed pages
- * (Commerce7 / eCellar products and collections) and emits our own
- * meta + OpenGraph + JSON-LD. Product output goes through the shared
- * renderer in the main plugin; collection title/meta and schema are
- * handled here because Rank Math needs its own title filters.
+ * CPT products (Commerce7 c7_product / eCellar ecellar_product) integrate
+ * into Rank Math's native head and sitewide @graph via filters: Rank Math
+ * keeps emitting WebSite / WebPage / Organization / BreadcrumbList and we
+ * only add the Product node on top (see
+ * betterseo_setup_rankmath_product_overrides here and
+ * betterseo_setup_rankmath_ecellar_product_overrides in inc/ecellar.php).
+ *
+ * Every other BetterSEO-managed page (legacy PAGE-mode product, collection,
+ * eCellar shop path) suppresses Rank Math's head output and emits our own
+ * meta + OpenGraph + JSON-LD. Legacy product output goes through the shared
+ * renderer in the main plugin; collection title/meta and schema are handled
+ * here because Rank Math needs its own title filters.
  * ------------------------------------------------------------------
  */
 
@@ -25,6 +32,10 @@ function betterseo_seo_rankmath_init() {
 	// document-title filters and the meta tags are printed here. Only for a
 	// real slug: the bare /collection/ page is left untouched.
 	add_action('wp', 'betterseo_setup_rankmath_collection_meta');
+
+	// Commerce7 CPT products: integrate the product into Rank Math's native
+	// head and sitewide @graph instead of replacing the whole head.
+	add_action('wp', 'betterseo_setup_rankmath_product_overrides');
 
 	// Custom sitemap provider: only needed in legacy PAGE mode or non-Commerce7 platforms.
 	// In CPT + Commerce7 mode, Rank Math indexes c7_product posts natively.
@@ -66,9 +77,136 @@ function rankmath_disable_features() {
 		return;
 	}
 
+	// CPT products (Commerce7 or eCellar) are NOT disabled here: they integrate
+	// with Rank Math's native head/@graph via filters (see
+	// betterseo_setup_rankmath_product_overrides), so Rank Math keeps emitting
+	// the sitewide graph and we only add the Product node on top.
+	$betterseo_platform = get_option('betterseo_platform', 'commerce7');
+	$is_cpt_product =
+		($post->post_type === 'c7_product'      && $betterseo_platform === 'commerce7')
+		|| ($post->post_type === 'ecellar_product' && $betterseo_platform === 'ecellar');
+	if ($is_cpt_product) {
+		return;
+	}
+
 	if (betterseo_is_managed_seo_page($post)) {
 		remove_all_actions('rank_math/head');
 	}
+}
+
+/**
+ * Commerce7 CPT products: override the fields we own through Rank Math filters
+ * and add our Product node to Rank Math's @graph. Mirrors
+ * betterseo_setup_yoast_product_overrides. Only CPT + commerce7 is integrated;
+ * legacy PAGE mode ('product') keeps the shared renderer.
+ */
+function betterseo_setup_rankmath_product_overrides() {
+	global $post;
+	if (!is_singular('c7_product')) {
+		return;
+	}
+	if (get_option('betterseo_platform', 'commerce7') !== 'commerce7') {
+		return;
+	}
+
+	$seo = betterseo_resolve_c7_product_seo_for_schema($post);
+	if (!is_array($seo) || empty($seo['title'])) {
+		return;
+	}
+
+	// get_permalink() already follows the permalink trailing-slash setting.
+	$permalink = get_permalink($post);
+	$title     = $seo['title'];
+	$desc      = isset($seo['description']) ? $seo['description'] : '';
+	$image     = isset($seo['image']) ? $seo['image'] : '';
+
+	// Override the fields we own; Rank Math still renders everything else
+	// (sitewide graph included). og:title / og:description are left to Rank
+	// Math, which derives them from the title/description filtered here.
+	add_filter('rank_math/frontend/title', function () use ($title) { return $title; }, 99);
+	add_filter('rank_math/frontend/canonical', function () use ($permalink) { return $permalink; }, 99);
+	add_filter('rank_math/opengraph/type', function () { return 'product'; }, 99);
+	add_filter('rank_math/opengraph/url', function () use ($permalink) { return $permalink; }, 99);
+	if ($desc !== '') {
+		add_filter('rank_math/frontend/description', function () use ($desc) { return $desc; }, 99);
+	}
+	if ($image !== '') {
+		add_filter('rank_math/opengraph/facebook/image', function () use ($image) { return $image; }, 99);
+		add_filter('rank_math/opengraph/twitter/image', function () use ($image) { return $image; }, 99);
+	}
+
+	// Non-public products stay out of the index.
+	$available_to = get_post_meta($post->ID, '_c7_security_available_to', true);
+	if ($available_to && $available_to !== 'Public') {
+		add_filter('rank_math/frontend/robots', function ($robots) {
+			$robots = is_array($robots) ? $robots : array();
+			$robots['index'] = 'noindex';
+			return $robots;
+		}, 99);
+	}
+
+	// Add our Product node to Rank Math's @graph (same shape as the Yoast piece).
+	add_filter('rank_math/json_ld', function ($data, $jsonld) use ($seo, $permalink) {
+		$product = array(
+			'@type'            => 'Product',
+			'@id'              => $permalink . '#product',
+			'name'             => $seo['title'],
+			'url'              => $permalink,
+			'mainEntityOfPage' => $permalink,
+			'brand'            => array(
+				'@type' => 'Brand',
+				'name'  => get_bloginfo('name'),
+			),
+		);
+		if (!empty($seo['description'])) {
+			$product['description'] = html_entity_decode($seo['description'], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+		}
+		if (!empty($seo['image'])) {
+			$product['image'] = $seo['image'];
+		}
+		if (!empty($seo['sku'])) {
+			$product['sku'] = $seo['sku'];
+		}
+		if ($seo['price'] !== '') {
+			$offer = array(
+				'@type'         => 'Offer',
+				'@id'           => $permalink . '#offer',
+				'url'           => $permalink,
+				'priceCurrency' => betterseo_c7_get_currency(),
+				'price'         => (string) $seo['price'],
+				'availability'  => !empty($seo['availability']) ? $seo['availability'] : 'https://schema.org/InStock',
+				'seller'        => array('@id' => home_url('/') . '#organization'),
+			);
+			$strikethrough = betterseo_offer_strikethrough_spec(isset($seo['regular_price']) ? $seo['regular_price'] : '');
+			if ($strikethrough !== null) {
+				$offer['priceSpecification'] = $strikethrough;
+			}
+			$product['offers'] = $offer;
+		}
+		$data['betterseo_product'] = $product;
+		return betterseo_rankmath_add_knowledge_graph($data);
+	}, 99, 2);
+
+	// Meta/Facebook catalog tags (product:*). Rank Math does not emit these,
+	// so printing them here adds no duplicates.
+	add_action('wp_head', function () use ($seo) {
+		$currency = betterseo_c7_get_currency();
+		$sku      = isset($seo['sku']) ? (string) $seo['sku'] : '';
+		if ($sku !== '') {
+			echo '<meta property="product:retailer_item_id" content="' . esc_attr($sku) . "\" />\n";
+		}
+		if ($seo['price'] === '') {
+			return;
+		}
+		$regular = isset($seo['regular_price']) ? $seo['regular_price'] : '';
+		$full    = $regular !== '' ? $regular : $seo['price'];
+		echo '<meta property="product:price:amount" content="' . esc_attr(number_format((float) $full, 2, '.', '')) . "\" />\n";
+		echo '<meta property="product:price:currency" content="' . esc_attr($currency) . "\" />\n";
+		if ($regular !== '') {
+			echo '<meta property="product:sale_price:amount" content="' . esc_attr(number_format((float) $seo['price'], 2, '.', '')) . "\" />\n";
+			echo '<meta property="product:sale_price:currency" content="' . esc_attr($currency) . "\" />\n";
+		}
+	}, 20);
 }
 
 function betterseo_setup_rankmath_collection_meta() {
@@ -156,8 +294,11 @@ function gorilion_opengraph_rankmath() {
 		}
 	}
 
-	// If it's a product page (Commerce7 only).
-	if ($betterseo_platform === 'commerce7' && ($post->post_type === 'c7_product' || $post->post_name === 'product')) {
+	// If it's a product page (Commerce7, legacy PAGE mode only).
+	// CPT products (c7_product) are handled by
+	// betterseo_setup_rankmath_product_overrides via Rank Math filters, so
+	// they are excluded here to avoid printing a second, duplicate head.
+	if ($betterseo_platform === 'commerce7' && $post->post_name === 'product' && $post->post_type !== 'c7_product') {
 		betterseo_render_c7_product_head($post, $result, $request_url, 'RANKMATH');
 	}
 }

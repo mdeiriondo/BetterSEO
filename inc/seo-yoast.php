@@ -118,9 +118,9 @@ function betterseo_setup_yoast_product_overrides() {
 				'@type'         => 'Offer',
 				'@id'           => $permalink . '#offer',
 				'url'           => $permalink,
-				'priceCurrency' => 'USD',
+				'priceCurrency' => betterseo_c7_get_currency(),
 				'price'         => (string) $seo['price'],
-				'availability'  => 'https://schema.org/InStock',
+				'availability'  => !empty($seo['availability']) ? $seo['availability'] : 'https://schema.org/InStock',
 			);
 			$strikethrough = betterseo_offer_strikethrough_spec(isset($seo['regular_price']) ? $seo['regular_price'] : '');
 			if ($strikethrough !== null) {
@@ -131,83 +131,6 @@ function betterseo_setup_yoast_product_overrides() {
 		$pieces[] = new BetterSEO_Product_Schema_Piece( $schema );
 		return $pieces;
 	}, 99, 2 );
-}
-
-function betterseo_get_c7_product_seo_data_for_post($post) {
-	if (!($post instanceof WP_Post)) {
-		return null;
-	}
-	$tenant_id = get_option('betterseo_tenant_id', '');
-	if (empty($tenant_id)) {
-		return null;
-	}
-	$slug = $post->post_name;
-	if (empty($slug)) {
-		return null;
-	}
-
-	$cache_key = 'betterseo_c7_seo_' . md5($tenant_id . '|' . $slug);
-	$cached = get_transient($cache_key);
-	if (is_array($cached)) {
-		return $cached;
-	}
-
-	$url = 'https://api.commerce7.com/v1/product/slug/' . urlencode($slug) . '/for-web';
-	$response = wp_remote_get($url, array(
-		'timeout' => 10,
-		'headers' => array('tenant' => $tenant_id),
-	));
-	if (is_wp_error($response)) {
-		return null;
-	}
-	$code = wp_remote_retrieve_response_code($response);
-	$body = wp_remote_retrieve_body($response);
-	if ((int) $code !== 200 || empty($body)) {
-		return null;
-	}
-	$data = json_decode($body, true);
-	if (!is_array($data)) {
-		return null;
-	}
-
-	$title = '';
-	if (!empty($data['seo']['title'])) {
-		$title = (string) $data['seo']['title'];
-	} elseif (!empty($data['title'])) {
-		$title = (string) $data['title'];
-	}
-
-	$desc = '';
-	if (!empty($data['seo']['description'])) {
-		$desc = (string) $data['seo']['description'];
-	}
-
-	$img = '';
-	if (!empty($data['image'])) {
-		$img = (string) $data['image'];
-	} elseif (!empty($data['images'][0]['src'])) {
-		$img = (string) $data['images'][0]['src'];
-	} elseif (!empty($data['images'][0]['url'])) {
-		$img = (string) $data['images'][0]['url'];
-	}
-
-	$pricing = betterseo_c7_resolve_variant_pricing(isset($data['variants'][0]) ? $data['variants'][0] : null);
-
-	$sku = '';
-	if (!empty($data['variants'][0]['sku'])) {
-		$sku = (string) $data['variants'][0]['sku'];
-	}
-
-	$result = array(
-		'title'         => $title,
-		'description'   => $desc,
-		'image'         => $img,
-		'price'         => $pricing['price'],
-		'regular_price' => $pricing['regular_price'],
-		'sku'           => $sku,
-	);
-	set_transient($cache_key, $result, 10 * MINUTE_IN_SECONDS);
-	return $result;
 }
 
 function betterseo_yoast_product_title($current) {
