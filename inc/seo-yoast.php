@@ -51,6 +51,7 @@ function betterseo_setup_yoast_collection_schema() {
 		add_filter('wpseo_opengraph_title', function () use ($title) { return $title; }, 99);
 		add_filter('wpseo_canonical', function () use ($url) { return $url; }, 99);
 		add_filter('wpseo_opengraph_url', function () use ($url) { return $url; }, 99);
+		add_filter('wpseo_opengraph_type', function () { return 'website'; }, 99);
 		if ($description !== '') {
 			add_filter('wpseo_metadesc', function () use ($description) { return $description; }, 99);
 			add_filter('wpseo_opengraph_desc', function () use ($description) { return $description; }, 99);
@@ -81,8 +82,19 @@ function betterseo_setup_yoast_product_overrides() {
 	add_filter('wpseo_opengraph_desc', 'betterseo_yoast_product_og_desc', 99);
 	add_filter('wpseo_opengraph_image', 'betterseo_yoast_product_og_image', 99);
 	add_filter('wpseo_twitter_image', 'betterseo_yoast_product_og_image', 99);
+	add_filter('wpseo_opengraph_image_width', 'betterseo_yoast_product_og_image_width', 99);
+	add_filter('wpseo_opengraph_image_height', 'betterseo_yoast_product_og_image_height', 99);
 	add_action('wpseo_add_opengraph_images', 'betterseo_yoast_product_add_og_image');
 	add_filter('wpseo_robots', 'betterseo_yoast_product_robots', 99);
+	add_filter('wpseo_opengraph_type', function () { return 'product'; }, 99);
+
+	// Meta/Facebook catalog tags (product:*), same output as Rank Math.
+	$catalog_seo = betterseo_resolve_c7_product_seo_for_schema($post);
+	if (is_array($catalog_seo) && !empty($catalog_seo['title'])) {
+		add_action('wp_head', function () use ($catalog_seo) {
+			betterseo_print_c7_product_catalog_tags($catalog_seo);
+		}, 20);
+	}
 
 	$captured_post = $post;
 	add_filter('wpseo_schema_graph_pieces', function( $pieces, $context ) use ( $captured_post ) {
@@ -200,6 +212,20 @@ function betterseo_yoast_product_og_image($current) {
 		return $for_web['image'];
 	}
 	return $current;
+}
+
+// Yoast only knows the size of media-library images; ours come from Commerce7,
+// whose API already reports the size of the variant we print.
+function betterseo_yoast_product_og_image_width($current) {
+	global $post;
+	$seo = betterseo_get_c7_product_seo_data_for_post($post);
+	return !empty($seo['image_width']) ? $seo['image_width'] : $current;
+}
+
+function betterseo_yoast_product_og_image_height($current) {
+	global $post;
+	$seo = betterseo_get_c7_product_seo_data_for_post($post);
+	return !empty($seo['image_height']) ? $seo['image_height'] : $current;
 }
 
 // Yoast only runs wpseo_opengraph_image on images it already found, so

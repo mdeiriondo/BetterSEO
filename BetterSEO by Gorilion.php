@@ -929,6 +929,32 @@ function betterseo_offer_strikethrough_spec($regular_price) {
 }
 
 /**
+ * Print the Meta/Facebook catalog tags (product:*) for a Commerce7 product.
+ * Shared by the Rank Math and Yoast integrations; neither plugin emits these
+ * tags, so printing them adds no duplicates.
+ *
+ * @param array $seo Resolved product SEO data (sku, price, regular_price).
+ */
+function betterseo_print_c7_product_catalog_tags($seo) {
+	$currency = betterseo_c7_get_currency();
+	$sku      = isset($seo['sku']) ? (string) $seo['sku'] : '';
+	if ($sku !== '') {
+		echo '<meta property="product:retailer_item_id" content="' . esc_attr($sku) . "\" />\n";
+	}
+	if ($seo['price'] === '') {
+		return;
+	}
+	$regular = isset($seo['regular_price']) ? $seo['regular_price'] : '';
+	$full    = $regular !== '' ? $regular : $seo['price'];
+	echo '<meta property="product:price:amount" content="' . esc_attr(number_format((float) $full, 2, '.', '')) . "\" />\n";
+	echo '<meta property="product:price:currency" content="' . esc_attr($currency) . "\" />\n";
+	if ($regular !== '') {
+		echo '<meta property="product:sale_price:amount" content="' . esc_attr(number_format((float) $seo['price'], 2, '.', '')) . "\" />\n";
+		echo '<meta property="product:sale_price:currency" content="' . esc_attr($currency) . "\" />\n";
+	}
+}
+
+/**
  * Store currency (ISO 4217, e.g. "AUD") configured in Commerce7.
  *
  * Read from the public /setting/for-web endpoint and cached for 12 hours.
@@ -1068,6 +1094,44 @@ function betterseo_c7_dedupe_meta_description_script() {
 	<?php
 }
 
+/**
+ * Product image from a Commerce7 product payload. Prefers the "large" format
+ * (1000px on the longest side, a few hundred KB) over the original upload,
+ * which is often 2 MB+ and makes link previews such as iMessage fall back to a
+ * page screenshot. The API already reports each format's size, so nothing is
+ * downloaded or measured here.
+ *
+ * @param array $data Commerce7 product.
+ * @return array Keys url, width, height (width/height 0 when unknown).
+ */
+function betterseo_c7_pick_product_image($data) {
+	if (!is_array($data)) {
+		return array('url' => '', 'width' => 0, 'height' => 0);
+	}
+	if (isset($data['product']) && is_array($data['product'])) {
+		$data = $data['product'];
+	}
+
+	$large = isset($data['images'][0]['formats']['large']) ? $data['images'][0]['formats']['large'] : null;
+	if (is_array($large) && !empty($large['src'])) {
+		return array(
+			'url'    => (string) $large['src'],
+			'width'  => isset($large['width']) ? (int) $large['width'] : 0,
+			'height' => isset($large['height']) ? (int) $large['height'] : 0,
+		);
+	}
+
+	$url = '';
+	if (!empty($data['image'])) {
+		$url = (string) $data['image'];
+	} elseif (!empty($data['images'][0]['src'])) {
+		$url = (string) $data['images'][0]['src'];
+	} elseif (!empty($data['images'][0]['url'])) {
+		$url = (string) $data['images'][0]['url'];
+	}
+	return array('url' => $url, 'width' => 0, 'height' => 0);
+}
+
 function betterseo_c7_parse_product_fields_from_api($data) {
 	if (!is_array($data)) {
 		return array(
@@ -1095,12 +1159,7 @@ function betterseo_c7_parse_product_fields_from_api($data) {
 		$description = (string) $data['seo']['description'];
 	}
 
-	$image = '';
-	if (!empty($data['image'])) {
-		$image = (string) $data['image'];
-	} elseif (!empty($data['images'][0]['src'])) {
-		$image = (string) $data['images'][0]['src'];
-	}
+	$image = betterseo_c7_pick_product_image($data);
 
 	$pricing = betterseo_c7_resolve_variant_pricing(isset($data['variants'][0]) ? $data['variants'][0] : null);
 
@@ -1112,7 +1171,9 @@ function betterseo_c7_parse_product_fields_from_api($data) {
 	return array(
 		'title'         => $title,
 		'description'   => $description,
-		'image'         => $image,
+		'image'         => $image['url'],
+		'image_width'   => $image['width'],
+		'image_height'  => $image['height'],
 		'price'         => $pricing['price'],
 		'regular_price' => $pricing['regular_price'],
 		'sku'           => $sku,
@@ -1527,6 +1588,7 @@ function betterseo_get_c7_og_data_for_post($post, $for_web = null) {
 	);
 }
 
+
 /**
  * SEO data for Yoast Product schema: /for-web first, then Admin product API.
  *
@@ -1582,14 +1644,7 @@ function betterseo_get_c7_product_seo_data_for_post($post) {
 		$desc = (string) $data['seo']['description'];
 	}
 
-	$img = '';
-	if (!empty($data['image'])) {
-		$img = (string) $data['image'];
-	} elseif (!empty($data['images'][0]['src'])) {
-		$img = (string) $data['images'][0]['src'];
-	} elseif (!empty($data['images'][0]['url'])) {
-		$img = (string) $data['images'][0]['url'];
-	}
+	$img = betterseo_c7_pick_product_image($data);
 
 	$pricing = betterseo_c7_resolve_variant_pricing(isset($data['variants'][0]) ? $data['variants'][0] : null);
 
@@ -1601,7 +1656,9 @@ function betterseo_get_c7_product_seo_data_for_post($post) {
 	$result = array(
 		'title'         => $title,
 		'description'   => $desc,
-		'image'         => $img,
+		'image'         => $img['url'],
+		'image_width'   => $img['width'],
+		'image_height'  => $img['height'],
 		'price'         => $pricing['price'],
 		'regular_price' => $pricing['regular_price'],
 		'sku'           => $sku,
@@ -2317,7 +2374,8 @@ function betterseo_render_c7_product_head($post, $result, $request_url, $provide
 	$wine = isset($response->wine) ? $response->wine : array();
 	$title = isset($response->seo->title) ? $response->seo->title : '';
 	$sku = isset($response->variants[0]->sku) ? $response->variants[0]->sku : '';
-	$img = isset($response->image) ? $response->image : '';
+	$picked = betterseo_c7_pick_product_image(json_decode((string) $responseData, true));
+	$img    = $picked['url'];
 
 	$keywords = implode(',', array($title, $sku, implode(',', (array) $wine)));
 	// Self canonical without the query string, with the trailing slash
@@ -2357,9 +2415,17 @@ function betterseo_render_c7_product_head($post, $result, $request_url, $provide
 	echo '<meta property="og:title" content="' . $title . "\"/>\n";
 	echo '<meta property="og:description" content="' . $description . "\"/>\n";
 	echo '<meta property="og:image" content="' . esc_url($img) . "\"/>\n";
+	// Size is only known for the picked Commerce7 format, not the admin fallback.
+	if ($img === $picked['url'] && $picked['width'] > 0 && $picked['height'] > 0) {
+		echo '<meta property="og:image:width" content="' . (int) $picked['width'] . "\"/>\n";
+		echo '<meta property="og:image:height" content="' . (int) $picked['height'] . "\"/>\n";
+	}
 	echo '<meta property="og:url" content="' . esc_url($full_url) . "\"/>\n";
 	echo '<meta property="og:site_name" content="' . esc_attr($site_title) . "\" />\n";
 	echo "<meta name=\"twitter:card\" content=\"summary_large_image\" />\n";
+	if ($img !== '') {
+		echo '<meta name="twitter:image" content="' . esc_url($img) . "\"/>\n";
+	}
 
 	// Meta catalog requires a unique item id: SKU, falling back to the Commerce7 product id.
 	$item_id = $sku !== '' ? (string) $sku : (isset($response->id) ? (string) $response->id : '');

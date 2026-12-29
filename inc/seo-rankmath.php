@@ -134,6 +134,19 @@ function betterseo_setup_rankmath_product_overrides() {
 		add_filter('rank_math/opengraph/facebook/image', function () use ($image) { return $image; }, 99);
 		add_filter('rank_math/opengraph/twitter/image', function () use ($image) { return $image; }, 99);
 	}
+	// Rank Math only knows the size of media-library images; Commerce7 reports ours.
+	if ($image !== '' && !empty($seo['image_width']) && !empty($seo['image_height'])) {
+		$image_width  = (int) $seo['image_width'];
+		$image_height = (int) $seo['image_height'];
+		add_filter('rank_math/opengraph/facebook/image_array', function ($attachment) use ($image, $image_width, $image_height) {
+			if (!is_array($attachment) || !isset($attachment['url']) || $attachment['url'] !== $image) {
+				return $attachment;
+			}
+			$attachment['width']  = $image_width;
+			$attachment['height'] = $image_height;
+			return $attachment;
+		}, 99);
+	}
 
 	// Non-public products stay out of the index.
 	$available_to = get_post_meta($post->ID, '_c7_security_available_to', true);
@@ -190,22 +203,7 @@ function betterseo_setup_rankmath_product_overrides() {
 	// Meta/Facebook catalog tags (product:*). Rank Math does not emit these,
 	// so printing them here adds no duplicates.
 	add_action('wp_head', function () use ($seo) {
-		$currency = betterseo_c7_get_currency();
-		$sku      = isset($seo['sku']) ? (string) $seo['sku'] : '';
-		if ($sku !== '') {
-			echo '<meta property="product:retailer_item_id" content="' . esc_attr($sku) . "\" />\n";
-		}
-		if ($seo['price'] === '') {
-			return;
-		}
-		$regular = isset($seo['regular_price']) ? $seo['regular_price'] : '';
-		$full    = $regular !== '' ? $regular : $seo['price'];
-		echo '<meta property="product:price:amount" content="' . esc_attr(number_format((float) $full, 2, '.', '')) . "\" />\n";
-		echo '<meta property="product:price:currency" content="' . esc_attr($currency) . "\" />\n";
-		if ($regular !== '') {
-			echo '<meta property="product:sale_price:amount" content="' . esc_attr(number_format((float) $seo['price'], 2, '.', '')) . "\" />\n";
-			echo '<meta property="product:sale_price:currency" content="' . esc_attr($currency) . "\" />\n";
-		}
+		betterseo_print_c7_product_catalog_tags($seo);
 	}, 20);
 }
 
